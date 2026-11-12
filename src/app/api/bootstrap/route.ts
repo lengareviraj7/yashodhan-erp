@@ -5,7 +5,7 @@ import { ApiError, handleApiError, parseBody } from "@/lib/api-utils";
 import { bootstrapSchema } from "@/lib/validation/phase1";
 import { User, hashPassword } from "@/models/User";
 import { ShopSettings } from "@/models/ShopSettings";
-import { recordAuditLog } from "@/models/AuditLog";
+import { AuditLog, recordAuditLog } from "@/models/AuditLog";
 import {
   checkAndConsumeBootstrapRateLimit,
   extractClientIp,
@@ -83,6 +83,13 @@ export async function POST(request: Request) {
         throw new ApiError(403, "Invalid initial setup authorization key");
       }
     }
+
+    await dbConnect();
+    await Promise.all([
+      User.createCollection().catch(() => {}),
+      ShopSettings.createCollection().catch(() => {}),
+      AuditLog.createCollection().catch(() => {}),
+    ]);
 
     const createdAdmin = await withTransaction(async (session) => {
       const existingCount = await User.countDocuments().session(session);

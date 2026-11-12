@@ -76,8 +76,14 @@ export function handleApiError(error: unknown): NextResponse {
   }
 
   console.error("[ERP API Error]", error);
+  const message = error instanceof Error ? error.message : "Internal server error";
   return NextResponse.json(
-    { error: "Internal server error" },
+    {
+      error: message,
+      ...(process.env.NODE_ENV === "development" && error instanceof Error && error.stack
+        ? { stack: error.stack }
+        : {}),
+    },
     { status: 500 }
   );
 }

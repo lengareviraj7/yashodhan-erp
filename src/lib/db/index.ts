@@ -49,12 +49,39 @@ export async function withTransaction<T>(
   const session = await mongoose.startSession();
   let result!: T;
   try {
-    await session.withTransaction(async () => {
-      result = await work(session);
-    });
-    return result;
+    try {
+      await session.withTransaction(async () => {
+        result = await work(session);
+      });
+      return result;
+    } catch (txError: unknown) {
+      const msg = txError instanceof Error ? txError.message : String(txError);
+      const codeName =
+        typeof txError === "object" && txError !== null && "codeName" in txError
+          ? (txError as { codeName?: string }).codeName
+          : undefined;
+
+      if (
+        msg.includes("replica set member or mongos") ||
+        msg.includes("transactions are not supported") ||
+        codeName === "IllegalOperation"
+      ) {
+        // Fall back to direct non-transactional execution for standalone MongoDB (e.g. local dev)
+        await session.endSession();
+        const fallbackSession = await mongoose.startSession();
+        try {
+          result = await work(fallbackSession);
+          return result;
+        } finally {
+          await fallbackSession.endSession();
+        }
+      }
+      throw txError;
+    }
   } finally {
-    await session.endSession();
+    if (!session.hasEnded) {
+      await session.endSession();
+    }
   }
 }
 
