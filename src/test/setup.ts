@@ -1,6 +1,14 @@
 import { beforeAll, afterAll, beforeEach } from "vitest";
 import { MongoMemoryReplSet } from "mongodb-memory-server";
 import mongoose from "mongoose";
+import path from "node:path";
+import fs from "node:fs";
+
+const tmpDir = path.resolve(process.cwd(), ".tmp-mongo");
+if (!fs.existsSync(tmpDir)) {
+  fs.mkdirSync(tmpDir, { recursive: true });
+}
+process.env.MONGOMS_SYSTEM_TMP_DIR = tmpDir;
 
 let replSet: MongoMemoryReplSet | null = null;
 
