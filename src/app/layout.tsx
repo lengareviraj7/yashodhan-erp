@@ -25,6 +25,13 @@ export const metadata: Metadata = {
     statusBarStyle: "default",
     title: "VastraFlow ERP",
   },
+  icons: {
+    icon: [
+      { url: "/icon.svg", type: "image/svg+xml" },
+      { url: "/favicon.ico", sizes: "any" },
+    ],
+    apple: "/apple-icon.png",
+  },
 };
 
 export const viewport: Viewport = {

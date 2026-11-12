@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="brandGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#145280" />
+      <stop offset="100%" stop-color="#2889CB" />
+    </linearGradient>
+  </defs>
+
+  <!-- Squircle rounded background -->
+  <rect width="64" height="64" rx="16" fill="url(#brandGrad)" />
+
+  <!-- Minimal Shirt Silhouette -->
+  <path
+    d="M21.5 13L32 19L42.5 13L53 20L49.2 30L44 28.5V52H20V28.5L14.8 30L11 20L21.5 13Z"
+    fill="#FFFFFF"
+  />
+
+  <!-- Center Placket -->
+  <path
+    d="M32 19V52"
+    stroke="#1C6CA4"
+    stroke-width="3"
+    stroke-linecap="round"
+  />
+
+  <!-- V-Collar -->
+  <path
+    d="M22 13.5L32 23L42 13.5"
+    fill="none"
+    stroke="#1C6CA4"
+    stroke-width="2.6"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Minimal Button Accents -->
+  <circle cx="32" cy="32" r="1.8" fill="#1C6CA4" />
+  <circle cx="32" cy="41" r="1.8" fill="#1C6CA4" />
+</svg>
+
