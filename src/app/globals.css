@@ -1,26 +1,182 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --vf-primary: #2787c9;
+  --vf-primary-hover: #1f72ac;
+  --vf-primary-active: #1a5e8f;
+  --vf-primary-ink: #1b679d;
+  --vf-secondary: #69b6e6;
+  --vf-sky-light: #eaf5fc;
+
+  --vf-bg: #f7fafc;
+  --vf-card: #ffffff;
+  --vf-text: #243447;
+  --vf-text-secondary: #718096;
+  --vf-text-muted-aa: #556477;
+  --vf-border: #e4ecf2;
+
+  --vf-success: #229b70;
+  --vf-success-bg: #ecf8f3;
+  --vf-success-ink: #166e4f;
+
+  --vf-warning: #d99b32;
+  --vf-warning-bg: #fdf6e8;
+  --vf-warning-ink: #8c6014;
+
+  --vf-danger: #d9534f;
+  --vf-danger-bg: #fdeeee;
+  --vf-danger-ink: #a93532;
+
+  --background: var(--vf-bg);
+  --foreground: var(--vf-text);
+  --surface: var(--vf-card);
+  --border: var(--vf-border);
+  --primary: var(--vf-primary);
+  --muted-foreground: var(--vf-text-secondary);
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-background: var(--vf-bg);
+  --color-foreground: var(--vf-text);
+  --color-surface: var(--vf-card);
+  --color-border: var(--vf-border);
+  --color-primary: var(--vf-primary);
+  --color-secondary: var(--vf-secondary);
+  --color-sky-light: var(--vf-sky-light);
+  --color-success: var(--vf-success);
+  --color-warning: var(--vf-warning);
+  --color-danger: var(--vf-danger);
+  --color-muted-foreground: var(--vf-text-secondary);
+
+  --font-sans: var(--font-geist-sans), system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html {
+  background-color: var(--vf-bg);
+  color: var(--vf-text);
+  overflow-x: clip;
+  -webkit-text-size-adjust: 100%;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-color: var(--vf-bg);
+  color: var(--vf-text);
+  font-family: var(--font-sans);
+  overflow-x: clip;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: rgba(39, 135, 201, 0.14);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* iPhone & Android safe-area utilities */
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.px-safe {
+  padding-left: env(safe-area-inset-left, 0px);
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+/* Subtle custom scrollbars for horizontal data matrices and sidebars */
+.vf-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.vf-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.vf-scroll::-webkit-scrollbar-thumb {
+  background: #cbd8e3;
+  border-radius: 9999px;
+}
+
+.vf-scroll::-webkit-scrollbar-thumb:hover {
+  background: #9fb3c5;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 10mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #162231 !important;
+    height: auto !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .no-print {
+    display: none !important;
+  }
+
+  .print-only {
+    display: block !important;
+  }
+
+  .print-container {
+    box-shadow: none !important;
+    border: none !important;
+    border-radius: 0 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: 100% !important;
+    width: 100% !important;
+  }
+
+  .vf-invoice-avoid-break {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  .vf-invoice-table {
+    width: 100% !important;
+    table-layout: fixed !important;
+  }
+
+  .vf-invoice-table thead {
+    display: table-header-group;
+  }
+
+  .vf-invoice-table tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  body.vf-printing-modal #vf-erp-shell {
+    display: none !important;
+  }
+
+  body.vf-printing-modal .vf-print-dialog-content {
+    position: static !important;
+    transform: none !important;
+    left: auto !important;
+    top: auto !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    max-height: none !important;
+    overflow: visible !important;
+    border: none !important;
+    box-shadow: none !important;
+    padding: 0 !important;
+  }
 }

@@ -1,0 +1,669 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { NextRequest } from "next/server";
+import { Types } from "mongoose";
+import type { Session } from "next-auth";
+
+const mockSessionHolder = vi.hoisted(() => ({
+  value: null as Session | null,
+}));
+
+vi.mock("@/auth", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/auth")>();
+  return {
+    ...actual,
+    auth: vi.fn(async () => mockSessionHolder.value),
+  };
+});
+
+import { dbConnect } from "@/lib/db";
+import { amountInWordsINR } from "@/lib/format";
+import { User, hashPassword } from "@/models/User";
+import { ShopSettings, getShopSettings } from "@/models/ShopSettings";
+import { ProductStyle } from "@/models/ProductStyle";
+import { ProductVariant, type IProductVariant } from "@/models/ProductVariant";
+import { SizeSet } from "@/models/SizeSet";
+import { Customer } from "@/models/Customer";
+import { CustomerLedgerEntry } from "@/models/CustomerLedgerEntry";
+import { SalesInvoice } from "@/models/SalesInvoice";
+import { PaymentReceipt } from "@/models/PaymentReceipt";
+import { StockMovement } from "@/models/StockMovement";
+import { AuditLog } from "@/models/AuditLog";
+import { GET as billingBootstrapGet } from "@/app/api/billing/bootstrap/route";
+import {
+  GET as billingInvoicesGet,
+  POST as billingInvoicesPost,
+} from "@/app/api/billing/invoices/route";
+import { GET as billingInvoiceDetailGet } from "@/app/api/billing/invoices/[id]/route";
+import { PUT as settingsPut } from "@/app/api/settings/route";
+
+function setSessionForUser(user: {
+  _id: Types.ObjectId | string;
+  username: string;
+  name: string;
+  role: "ADMIN" | "STAFF" | "MANAGER" | "BILLING" | "ACCOUNTANT";
+}) {
+  mockSessionHolder.value = {
+    user: {
+      id: user._id.toString(),
+      username: user.username,
+      name: user.name,
+      role: user.role,
+      sessionVersion: 1,
+      rememberMe: false,
+    },
+    expires: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+  };
+}
+
+async function seedBillingContext() {
+  await dbConnect();
+  await getShopSettings();
+  const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const [adminHash, staffHash, acctHash] = await Promise.all([
+    hashPassword("AdminPass@123"),
+    hashPassword("StaffPass@123"),
+    hashPassword("AcctPass@123"),
+  ]);
+
+  const [admin, staff, accountant] = await Promise.all([
+    User.create({
+      username: `bill_admin_${suffix}`,
+      name: "Billing Admin",
+      passwordHash: adminHash,
+      role: "ADMIN",
+      isActive: true,
+      sessionVersion: 1,
+    }),
+    User.create({
+      username: `bill_staff_${suffix}`,
+      name: "POS Counter Staff",
+      passwordHash: staffHash,
+      role: "STAFF",
+      isActive: true,
+      sessionVersion: 1,
+    }),
+    User.create({
+      username: `bill_acct_${suffix}`,
+      name: "Accounts Viewer",
+      passwordHash: acctHash,
+      role: "ACCOUNTANT",
+      isActive: true,
+      sessionVersion: 1,
+    }),
+  ]);
+
+  const style = await ProductStyle.create({
+    styleCode: `LN001_${suffix.toUpperCase()}`,
+    name: "Linen Shirt",
+    category: "Casual",
+    fabricType: "Linen",
+    gstRate: 5,
+    status: "ACTIVE",
+    createdBy: admin._id,
+  });
+
+  const specs = [
+    { size: "S", stock: 20, rate: 30000, cost: 20000 },
+    { size: "M", stock: 30, rate: 32000, cost: 21000 },
+    { size: "L", stock: 15, rate: 34000, cost: 22000 },
+    { size: "XL", stock: 18, rate: 36000, cost: 23000 },
+    { size: "XXL", stock: 12, rate: 38000, cost: 24000 },
+  ];
+
+  const variants: Record<string, IProductVariant> = {};
+  for (const s of specs) {
+    const doc = await new ProductVariant({
+      productStyleId: style._id,
+      color: "Black",
+      size: s.size,
+      sku: `LN001-${suffix.toUpperCase()}-BLK-${s.size}`,
+      costPricePaise: s.cost,
+      wholesaleRatePaise: s.rate,
+      currentStock: s.stock,
+      minStockLevel: 5,
+      isActive: true,
+      createdBy: admin._id,
+    }).save();
+    variants[s.size] = doc;
+  }
+
+  const sizeSet = await SizeSet.create({
+    productStyleId: style._id,
+    color: "Black",
+    setName: "5-Pc Black Assortment",
+    setCode: `SET-${suffix.toUpperCase()}`,
+    items: specs.map((s) => ({
+      productVariantId: variants[s.size]._id,
+      size: s.size,
+      qty: 1,
+    })),
+    totalShirtsPerSet: 5,
+    isDefault: true,
+    isActive: true,
+    createdBy: admin._id,
+  });
+
+  const customer = await Customer.create({
+    customerCode: `CUST-${suffix.toUpperCase()}`,
+    shopName: "Sai Collection",
+    ownerName: "Rahul Patil",
+    phone: "9876543210",
+    village: "Vita",
+    city: "Khanapur",
+    district: "Sangli",
+    state: "Maharashtra",
+    stateCode: "27",
+    openingBalancePaise: 500000, // ₹5,000
+    outstandingBalancePaise: 500000,
+    isActive: true,
+    createdBy: admin._id,
+  });
+
+  await CustomerLedgerEntry.create({
+    customerId: customer._id,
+    entryDate: new Date("2026-10-01"),
+    entryType: "OPENING_BALANCE",
+    debitPaise: 500000,
+    creditPaise: 0,
+    runningBalancePaise: 500000,
+    referenceType: "CUSTOMER",
+    referenceId: customer._id,
+    referenceNumber: customer.customerCode,
+    description: "Opening balance for Sai Collection",
+    createdBy: admin._id,
+  });
+
+  return { admin, staff, accountant, style, variants, sizeSet, customer, suffix };
+}
+
+describe("Wholesale Billing / POS Module", () => {
+  beforeEach(() => {
+    mockSessionHolder.value = null;
+  });
+
+  it("bills Complete Size Sets + Loose Sizes together, deducts combined stock size-wise, records ledger + payment + audit atomically", async () => {
+    const { admin, variants, sizeSet, customer } = await seedBillingContext();
+    setSessionForUser(admin);
+
+    // 3 sets of S1 M1 L1 XL1 XXL1 (15 pcs, ₹1,700/set = ₹5,100)
+    // + Loose L: 4 pcs (4*340 = ₹1,360) + XL: 2 pcs (2*360 = ₹720) -> Loose ₹2,080
+    // Gross = ₹7,180.00 (718000 paise); 5% GST Exclusive = ₹359.00 (CGST ₹179.50 + SGST ₹179.50)
+    // Grand Total = ₹7,539.00 (753900 paise); Pay ₹3,539.00 via UPI => Balance = ₹4,000.00
+    const res = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          invoiceDate: "2026-11-12",
+          sizeSetLines: [{ sizeSetId: sizeSet._id.toString(), setCount: 3 }],
+          looseLines: [
+            { productVariantId: variants.L._id.toString(), quantity: 4 },
+            { productVariantId: variants.XL._id.toString(), quantity: 2 },
+          ],
+          paymentMode: "UPI",
+          amountReceived: 3539,
+          referenceNo: "UPI-BILL-991",
+          notes: "Urgent Sangli bus parcel",
+          idempotencyKey: `idem-pos-1-${Date.now()}`,
+        }),
+      })
+    );
+
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body.deduplicated).toBe(false);
+    expect(body.invoice.invoiceNumber).toMatch(/^VFL-\d{4}-\d{4}$/);
+    expect(body.invoice.totalSetCount).toBe(3);
+    expect(body.invoice.totalPieces).toBe(21); // 15 + 6
+    expect(body.invoice.grossAmountPaise).toBe(718000);
+    expect(body.invoice.subtotalTaxablePaise).toBe(718000);
+    expect(body.invoice.cgstPaise).toBe(17950);
+    expect(body.invoice.sgstPaise).toBe(17950);
+    expect(body.invoice.igstPaise).toBe(0);
+    expect(body.invoice.grandTotalPaise).toBe(753900);
+    expect(body.invoice.paidAmountPaise).toBe(353900);
+    expect(body.invoice.balanceDuePaise).toBe(400000);
+    expect(body.invoice.paymentStatus).toBe("PARTIAL");
+    expect(body.invoice.paymentReceiptNumber).toMatch(/^RCP-\d{4}-\d{4}$/);
+
+    // Verify exact combined stock deductions per size
+    const freshS = await ProductVariant.findById(variants.S._id).lean();
+    const freshM = await ProductVariant.findById(variants.M._id).lean();
+    const freshL = await ProductVariant.findById(variants.L._id).lean();
+    const freshXL = await ProductVariant.findById(variants.XL._id).lean();
+    const freshXXL = await ProductVariant.findById(variants.XXL._id).lean();
+
+    expect(freshS?.currentStock).toBe(17); // 20 - 3
+    expect(freshM?.currentStock).toBe(27); // 30 - 3
+    expect(freshL?.currentStock).toBe(8); // 15 - (3 + 4)
+    expect(freshXL?.currentStock).toBe(13); // 18 - (3 + 2)
+    expect(freshXXL?.currentStock).toBe(9); // 12 - 3
+
+    // Verify 5 StockMovement SALE_OUT entries created
+    const movements = await StockMovement.find({
+      referenceId: new Types.ObjectId(body.invoice._id),
+      movementType: "SALE_OUT",
+    }).lean();
+    expect(movements).toHaveLength(5);
+
+    // Verify customer outstanding updated cleanly: ₹5,000 + ₹7,539 - ₹3,539 = ₹9,000 (900000 paise)
+    const freshCust = await Customer.findById(customer._id).lean();
+    expect(freshCust?.totalInvoicedPaise).toBe(753900);
+    expect(freshCust?.totalPaidPaise).toBe(353900);
+    expect(freshCust?.outstandingBalancePaise).toBe(900000);
+
+    // Verify ledger entries in chronological order
+    const ledger = await CustomerLedgerEntry.find({ customerId: customer._id })
+      .sort({ _id: 1 })
+      .lean();
+    expect(ledger).toHaveLength(3);
+    expect(ledger[1].entryType).toBe("SALES_INVOICE");
+    expect(ledger[1].runningBalancePaise).toBe(1253900);
+    expect(ledger[2].entryType).toBe("PAYMENT_RECEIPT");
+    expect(ledger[2].runningBalancePaise).toBe(900000);
+
+    // Verify PaymentReceipt & AuditLog
+    const receipt = await PaymentReceipt.findById(body.invoice.paymentReceiptId).lean();
+    expect(receipt?.amountPaise).toBe(353900);
+    expect(receipt?.allocations[0]?.allocatedPaise).toBe(353900);
+
+    const audit = await AuditLog.findOne({
+      action: "INVOICE_CREATED",
+      entityId: body.invoice._id,
+    }).lean();
+    expect(audit).toBeTruthy();
+  });
+
+  it("prevents negative stock across combined Size Set + Loose quantities and rolls back atomically", async () => {
+    const { admin, variants, sizeSet, customer } = await seedBillingContext();
+    setSessionForUser(admin);
+
+    // Size L has 15 stock; 3 sets need 3 + loose needs 14 => 17 > 15!
+    const failRes = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          invoiceDate: "2026-11-12",
+          sizeSetLines: [{ sizeSetId: sizeSet._id.toString(), setCount: 3 }],
+          looseLines: [
+            { productVariantId: variants.L._id.toString(), quantity: 14 },
+          ],
+          paymentMode: "CREDIT",
+          amountReceived: 0,
+        }),
+      })
+    );
+
+    expect(failRes.status).toBe(400);
+    const errBody = await failRes.json();
+    expect(errBody.error).toMatch(/Insufficient stock/i);
+
+    // Zero partial mutations should exist (rollback intact)
+    const freshS = await ProductVariant.findById(variants.S._id).lean();
+    const freshL = await ProductVariant.findById(variants.L._id).lean();
+    expect(freshS?.currentStock).toBe(20);
+    expect(freshL?.currentStock).toBe(15);
+    expect(await SalesInvoice.countDocuments({ customerId: customer._id })).toBe(0);
+    expect(
+      await CustomerLedgerEntry.countDocuments({
+        customerId: customer._id,
+        entryType: "SALES_INVOICE",
+      })
+    ).toBe(0);
+  });
+
+  it("respects ShopSettings tax modes (INCLUSIVE, IGST, GST disabled) plus CHEQUE and CREDIT sales", async () => {
+    const { admin, variants, customer } = await seedBillingContext();
+    setSessionForUser(admin);
+
+    // 1. Inter-state IGST with GST Inclusive pricing + 12% per-item GST on full CREDIT
+    await ShopSettings.updateOne(
+      { key: "DEFAULT" },
+      { $set: { gstEnabled: true, taxMode: "INCLUSIVE", roundOffEnabled: true } }
+    );
+    await Customer.updateOne(
+      { _id: customer._id },
+      { $set: { stateCode: "29", state: "Karnataka" } }
+    );
+
+    const creditRes = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          invoiceDate: "2026-11-12",
+          looseLines: [
+            {
+              productVariantId: variants.S._id.toString(),
+              quantity: 10, // 10 * 300 = ₹3,000 inclusive
+              gstRate: 12,
+            },
+          ],
+          paymentMode: "CREDIT",
+          amountReceived: 0,
+        }),
+      })
+    );
+
+    expect(creditRes.status).toBe(201);
+    const creditBody = await creditRes.json();
+    expect(creditBody.invoice.isInterState).toBe(true);
+    expect(creditBody.invoice.taxMode).toBe("INCLUSIVE");
+    expect(creditBody.invoice.grandTotalPaise).toBe(300000);
+    expect(creditBody.invoice.cgstPaise).toBe(0);
+    expect(creditBody.invoice.sgstPaise).toBe(0);
+    expect(creditBody.invoice.igstPaise).toBeGreaterThan(0);
+    expect(creditBody.invoice.subtotalTaxablePaise + creditBody.invoice.igstPaise).toBe(
+      300000
+    );
+    expect(creditBody.invoice.paymentStatus).toBe("UNPAID");
+    expect(creditBody.invoice.paymentReceiptId).toBeNull();
+
+    // 2. Disable GST in ShopSettings -> bill paid in full via CHEQUE
+    await ShopSettings.updateOne(
+      { key: "DEFAULT" },
+      { $set: { gstEnabled: false, taxMode: "EXCLUSIVE" } }
+    );
+
+    const chequeRes = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          invoiceDate: "2026-11-12",
+          looseLines: [
+            { productVariantId: variants.M._id.toString(), quantity: 5 }, // 5 * 320 = ₹1,600
+          ],
+          paymentMode: "CHEQUE",
+          amountReceived: 1600,
+          referenceNo: "CHQ-448811",
+        }),
+      })
+    );
+
+    expect(chequeRes.status).toBe(201);
+    const chequeBody = await chequeRes.json();
+    expect(chequeBody.invoice.gstEnabled).toBe(false);
+    expect(chequeBody.invoice.totalGstPaise).toBe(0);
+    expect(chequeBody.invoice.grandTotalPaise).toBe(160000);
+    expect(chequeBody.invoice.paidAmountPaise).toBe(160000);
+    expect(chequeBody.invoice.balanceDuePaise).toBe(0);
+    expect(chequeBody.invoice.paymentStatus).toBe("PAID");
+    expect(chequeBody.invoice.paymentMode).toBe("CHEQUE");
+  });
+
+  it("prevents duplicate submissions via idempotencyKey and enforces STAFF cost redaction & ACCOUNTANT 403", async () => {
+    const { staff, accountant, variants, sizeSet, customer } =
+      await seedBillingContext();
+
+    // Restore GST defaults cleanly
+    await ShopSettings.updateOne(
+      { key: "DEFAULT" },
+      { $set: { gstEnabled: true, taxMode: "EXCLUSIVE", roundOffEnabled: true } }
+    );
+
+    // STAFF bootstrap should redact costPricePaise
+    setSessionForUser(staff);
+    const bootRes = await billingBootstrapGet(
+      new NextRequest("http://localhost/api/billing/bootstrap")
+    );
+    expect(bootRes.status).toBe(200);
+    const bootText = await bootRes.text();
+    expect(bootText).not.toContain("costPricePaise");
+
+    // STAFF creates an invoice with idempotencyKey twice
+    const idemKey = `idem-dedup-${Date.now()}`;
+    const payload = JSON.stringify({
+      customerId: customer._id.toString(),
+      invoiceDate: "2026-11-12",
+      sizeSetLines: [{ sizeSetId: sizeSet._id.toString(), setCount: 1 }],
+      paymentMode: "CASH",
+      amountReceived: 1785,
+      idempotencyKey: idemKey,
+    });
+
+    const first = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: payload,
+      })
+    );
+    expect(first.status).toBe(201);
+    const firstBody = await first.json();
+    const firstText = JSON.stringify(firstBody);
+    expect(firstText).not.toContain("totalCogsPaise");
+    expect(firstText).not.toContain("costPerPiecePaise");
+
+    const second = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: payload,
+      })
+    );
+    expect(second.status).toBe(200);
+    const secondBody = await second.json();
+    expect(secondBody.deduplicated).toBe(true);
+    expect(secondBody.invoice.invoiceNumber).toBe(firstBody.invoice.invoiceNumber);
+
+    // Stock only deducted ONCE (S went from 20 -> 19, not 18)
+    const freshS = await ProductVariant.findById(variants.S._id).lean();
+    expect(freshS?.currentStock).toBe(19);
+
+    // STAFF detail & list also redact cost fields
+    const detailRes = await billingInvoiceDetailGet(
+      new NextRequest(
+        `http://localhost/api/billing/invoices/${firstBody.invoice._id}`
+      ),
+      { params: Promise.resolve({ id: firstBody.invoice._id }) }
+    );
+    expect(detailRes.status).toBe(200);
+    const detailText = await detailRes.text();
+    expect(detailText).not.toContain("totalCogsPaise");
+    expect(detailText).not.toContain("costPerPiecePaise");
+
+    const listRes = await billingInvoicesGet(
+      new NextRequest("http://localhost/api/billing/invoices")
+    );
+    expect(listRes.status).toBe(200);
+
+    // ACCOUNTANT has billing:view but NOT billing:create -> 403 on POST
+    setSessionForUser(accountant);
+    const acctPost = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          invoiceDate: "2026-11-12",
+          looseLines: [
+            { productVariantId: variants.S._id.toString(), quantity: 1 },
+          ],
+          paymentMode: "CREDIT",
+          amountReceived: 0,
+        }),
+      })
+    );
+    expect(acctPost.status).toBe(403);
+  });
+
+  it("formats INR amount in words accurately including lakhs, crores, and paise", () => {
+    expect(amountInWordsINR(0)).toBe("Rupees Zero Only");
+    expect(amountInWordsINR(930300)).toBe(
+      "Rupees Nine Thousand Three Hundred Three Only"
+    );
+    expect(amountInWordsINR(12456050)).toBe(
+      "Rupees One Lakh Twenty Four Thousand Five Hundred Sixty and Fifty Paise Only"
+    );
+    expect(amountInWordsINR(2050000000)).toBe(
+      "Rupees Two Crore Five Lakh Only"
+    );
+    expect(amountInWordsINR(20500000000)).toBe(
+      "Rupees Twenty Crore Fifty Lakh Only"
+    );
+  });
+
+  it("preserves saved invoice product names, size combinations, prices, customer, and seller snapshots even after catalog & settings changes", async () => {
+    const { admin, style, sizeSet, variants, customer } =
+      await seedBillingContext();
+    setSessionForUser(admin);
+
+    // Configure seller identity, return policy & A5 default format via PUT /api/settings
+    const settingsRes = await settingsPut(
+      new Request("http://localhost/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          companyName: "Yashodhan Shirts Originals",
+          businessCategory: "Shirt Manufacturer & Wholesaler",
+          tagline: "Pure Cotton & Linen Wholesale",
+          phone: "9822001122",
+          email: "dispatch@yashodhan.test",
+          address: "Plot 12, Textile Park",
+          city: "Ichalkaranji",
+          state: "Maharashtra",
+          stateCode: "27",
+          gstin: "27AAAAA0000A1Z5",
+          gstEnabled: true,
+          defaultGstRate: 5,
+          taxMode: "EXCLUSIVE",
+          roundOffEnabled: true,
+          defaultPrintFormat: "A5",
+          invoicePrefix: "VFL",
+          jobChallanPrefix: "JOB",
+          purchasePrefix: "PUR",
+          returnPrefix: "SRN",
+          receiptPrefix: "RCP",
+          paymentPrefix: "PAY",
+          expensePrefix: "EXP",
+          defaultSizes: ["S", "M", "L", "XL", "XXL", "3XL"],
+          lowStockThreshold: 10,
+          defaultCreditDays: 15,
+          termsAndConditions: "Original invoice terms apply.",
+          returnPolicy: "7-day manufacturing defect exchange only.",
+        }),
+      })
+    );
+    expect(settingsRes.status).toBe(200);
+
+    // Reject unsafe javascript: logo URL
+    const unsafeLogoRes = await settingsPut(
+      new Request("http://localhost/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          companyName: "Yashodhan Shirts Originals",
+          logoUrl: "javascript:alert(1)",
+          invoicePrefix: "VFL",
+          jobChallanPrefix: "JOB",
+          purchasePrefix: "PUR",
+          returnPrefix: "SRN",
+          receiptPrefix: "RCP",
+          paymentPrefix: "PAY",
+          expensePrefix: "EXP",
+          defaultSizes: ["S", "M", "L", "XL", "XXL", "3XL"],
+          lowStockThreshold: 10,
+        }),
+      })
+    );
+    expect(unsafeLogoRes.status).toBe(400);
+
+    // Issue invoice with 3 sets (15 pcs)
+    const createRes = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          invoiceDate: "2026-11-12",
+          sizeSetLines: [{ sizeSetId: sizeSet._id.toString(), setCount: 3 }],
+          paymentMode: "CASH",
+          amountReceived: 5355,
+        }),
+      })
+    );
+    expect(createRes.status).toBe(201);
+    const createdBody = await createRes.json();
+    const invoiceId = createdBody.invoice._id;
+
+    // Now mutate catalog product name, styleCode, variant rate, size set name/composition, customer name/owner, AND shop settings!
+    await ProductStyle.updateOne(
+      { _id: style._id },
+      { $set: { name: "Renamed Satin Shirt", styleCode: "SAT999", hsnCode: "6206" } }
+    );
+    await ProductVariant.updateOne(
+      { _id: variants.S._id },
+      { $set: { wholesaleRatePaise: 99900 } }
+    );
+    await SizeSet.updateOne(
+      { _id: sizeSet._id },
+      {
+        $set: {
+          setName: "Modified 2-Pc Mini Set",
+          items: [
+            {
+              productVariantId: variants.S._id,
+              sku: variants.S.sku,
+              size: "S",
+              qty: 2,
+            },
+          ],
+        },
+      }
+    );
+    await Customer.updateOne(
+      { _id: customer._id },
+      {
+        $set: {
+          shopName: "New Shop Name After Edit",
+          ownerName: "Changed Owner",
+          address: "Changed Address",
+          phone: "9999988888",
+        },
+      }
+    );
+    await ShopSettings.updateOne(
+      { key: "DEFAULT" },
+      {
+        $set: {
+          companyName: "Rebranded Textiles Co.",
+          returnPolicy: "No returns allowed anymore.",
+        },
+      }
+    );
+
+    // Fetch saved invoice detail -> MUST retain 100% original values!
+    const detailRes = await billingInvoiceDetailGet(
+      new NextRequest(`http://localhost/api/billing/invoices/${invoiceId}`),
+      { params: Promise.resolve({ id: invoiceId }) }
+    );
+    expect(detailRes.status).toBe(200);
+    const detail = await detailRes.json();
+
+    expect(detail.invoice.sizeSetLines[0].productName).toBe("Linen Shirt");
+    expect(detail.invoice.sizeSetLines[0].styleCode).toBe(style.styleCode);
+    expect(detail.invoice.sizeSetLines[0].setName).toBe("5-Pc Black Assortment");
+    expect(detail.invoice.sizeSetLines[0].setCount).toBe(3);
+    expect(detail.invoice.sizeSetLines[0].totalPieces).toBe(15);
+    expect(detail.invoice.sizeSetLines[0].setRatePaise).toBe(170000);
+    expect(detail.invoice.sizeSetLines[0].variantBreakdown).toHaveLength(5);
+    expect(
+      detail.invoice.sizeSetLines[0].variantBreakdown.map(
+        (b: { size: string; totalQty: number }) => `${b.size}:${b.totalQty}`
+      )
+    ).toEqual(["S:3", "M:3", "L:3", "XL:3", "XXL:3"]);
+    expect(detail.invoice.grandTotalPaise).toBe(535500);
+    expect(detail.invoice.customerName).toBe("Sai Collection");
+    expect(detail.invoice.customerOwnerName).toBe("Rahul Patil");
+    expect(detail.shopSettings.companyName).toBe("Yashodhan Shirts Originals");
+    expect(detail.shopSettings.returnPolicy).toBe(
+      "7-day manufacturing defect exchange only."
+    );
+  });
+});

@@ -1,0 +1,2666 @@
+"use client";
+
+import React, { useMemo, useState } from "react";
+import Link from "next/link";
+import {
+  AlertTriangle,
+  Building2,
+  CheckCircle2,
+  CreditCard,
+  FilePlus2,
+  Layers,
+  MapPin,
+  Minus,
+  Package,
+  Phone,
+  Plus,
+  Printer,
+  Receipt,
+  Search,
+  Shirt,
+  ShoppingCart,
+  Trash2,
+  UserPlus,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Badge } from "@/components/ui/badge";
+import { NativeSelect } from "@/components/ui/native-select";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useToast } from "@/components/ui/toast";
+import { StatCard } from "@/components/shared/stat-card";
+import { SectionCard } from "@/components/shared/section-card";
+import { StatusBadge } from "@/components/shared/status-badge";
+import { EmptyState } from "@/components/shared/empty-state";
+import { CustomerFormDialog } from "@/components/customers/customer-form-dialog";
+import { InvoicePrintView } from "@/components/billing/invoice-print-view";
+import {
+  calculateWholesaleInvoicePaise,
+  type BillingDiscountType,
+} from "@/lib/domain/product-pricing";
+import { buildTaxSelectOptions } from "@/lib/domain/settings-defaults";
+import { hasPermission } from "@/lib/auth/permissions";
+import {
+  formatDate,
+  formatPaiseINR,
+  paiseToRupees,
+  rupeesToPaise,
+  toISODateInput,
+} from "@/lib/format";
+import type { UserRole } from "@/types/next-auth";
+import type { CustomerDTO } from "@/services/customer.service";
+import type {
+  BillingBootstrapDTO,
+  BillingCustomerOptionDTO,
+  SalesInvoiceDTO,
+} from "@/services/billing.service";
+
+interface BillingClientProps {
+  userRole: UserRole;
+  initialBootstrap: BillingBootstrapDTO;
+  initialInvoices: SalesInvoiceDTO[];
+  initialSummary: {
+    totalInvoices: number;
+    totalBilledPaise: number;
+    totalCollectedPaise: number;
+    totalPendingPaise: number;
+    totalPieces: number;
+  };
+}
+
+interface DraftSetLine {
+  uid: string;
+  sizeSetId: string;
+  setCode: string;
+  setName: string;
+  productStyleId: string;
+  styleCode: string;
+  productName: string;
+  color: string;
+  setCount: number;
+  setRatePaise: number;
+  gstRate: number;
+  discountType: BillingDiscountType;
+  discountValue: number;
+  variantBreakdown: Array<{
+    productVariantId: string;
+    sku: string;
+    size: string;
+    qtyPerSet: number;
+    ratePerPiecePaise: number;
+    costPerPiecePaise: number;
+  }>;
+}
+
+interface DraftLooseLine {
+  uid: string;
+  productVariantId: string;
+  productStyleId: string;
+  sku: string;
+  styleCode: string;
+  productName: string;
+  color: string;
+  size: string;
+  quantity: number;
+  ratePerPiecePaise: number;
+  costPerPiecePaise: number;
+  gstRate: number;
+  discountType: BillingDiscountType;
+  discountValue: number;
+}
+
+type PaymentModeInput = "CASH" | "UPI" | "BANK_TRANSFER" | "CHEQUE" | "CREDIT";
+
+function makeIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `inv-${crypto.randomUUID()}`;
+  }
+  return `inv-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function addDaysISO(baseDate: string, days: number): string {
+  const d = new Date(baseDate || toISODateInput());
+  if (Number.isNaN(d.getTime())) return toISODateInput();
+  d.setUTCDate(d.getUTCDate() + Math.max(0, days));
+  return d.toISOString().slice(0, 10);
+}
+
+export function BillingClient({
+  userRole,
+  initialBootstrap,
+  initialInvoices,
+  initialSummary,
+}: BillingClientProps) {
+  const { toast } = useToast();
+  const canCreateBill = hasPermission(userRole, "billing:create");
+  const canManageCustomers = hasPermission(userRole, "customers:manage");
+
+  const [bootstrap, setBootstrap] = useState<BillingBootstrapDTO>(initialBootstrap);
+  const [invoices, setInvoices] = useState<SalesInvoiceDTO[]>(initialInvoices);
+  const [invoiceSummary, setInvoiceSummary] = useState(initialSummary);
+
+  const [activeTab, setActiveTab] = useState<string>(
+    canCreateBill ? "pos" : "history"
+  );
+
+  // Invoice header state
+  const [invoiceDate, setInvoiceDate] = useState<string>(toISODateInput());
+  const initialCustomer =
+    bootstrap.customers.find((c) => c._id === bootstrap.initialCustomerId) ??
+    null;
+  const [selectedCustomerId, setSelectedCustomerId] = useState<string>(
+    initialCustomer?._id ?? ""
+  );
+  const [dueDate, setDueDate] = useState<string>(
+    addDaysISO(
+      toISODateInput(),
+      initialCustomer?.paymentTermsDays ?? bootstrap.shopSettings.defaultCreditDays
+    )
+  );
+  const [isInterState, setIsInterState] = useState<boolean>(
+    initialCustomer
+      ? Boolean(
+          initialCustomer.stateCode &&
+            bootstrap.shopSettings.stateCode &&
+            initialCustomer.stateCode !== bootstrap.shopSettings.stateCode
+        )
+      : false
+  );
+  const [customerSearch, setCustomerSearch] = useState("");
+  const [addCustomerOpen, setAddCustomerOpen] = useState(false);
+
+  // Product / Item builder state
+  const [productSearch, setProductSearch] = useState("");
+  const [selectedProductId, setSelectedProductId] = useState<string>(
+    bootstrap.catalogProducts[0]?._id ?? ""
+  );
+  const [selectedColor, setSelectedColor] = useState<string>(
+    bootstrap.catalogProducts[0]?.colors[0]?.color ?? ""
+  );
+  const [saleMode, setSaleMode] = useState<"SET" | "LOOSE">("SET");
+
+  // Type 1: Size Set builder state
+  const [selectedSizeSetId, setSelectedSizeSetId] = useState<string>(
+    bootstrap.catalogProducts[0]?.colors[0]?.sizeSets[0]?._id ?? ""
+  );
+  const [setCountInput, setSetCountInput] = useState<string>("1");
+  const [setDiscountType, setSetDiscountType] =
+    useState<BillingDiscountType>("NONE");
+  const [setDiscountValue, setSetDiscountValue] = useState<string>("0");
+  const [setGstOverride, setSetGstOverride] = useState<string>("");
+
+  // Type 2: Loose Size builder state
+  const [looseQtyInputs, setLooseQtyInputs] = useState<Record<string, string>>(
+    {}
+  );
+  const [looseDiscountType, setLooseDiscountType] =
+    useState<BillingDiscountType>("NONE");
+  const [looseDiscountValue, setLooseDiscountValue] = useState<string>("0");
+  const [looseGstOverride, setLooseGstOverride] = useState<string>("");
+
+  // Bill cart & summary state
+  const [setCart, setSetCart] = useState<DraftSetLine[]>([]);
+  const [looseCart, setLooseCart] = useState<DraftLooseLine[]>([]);
+  const [billDiscountType, setBillDiscountType] =
+    useState<BillingDiscountType>("NONE");
+  const [billDiscountValue, setBillDiscountValue] = useState<string>("0");
+
+  // Payment state
+  const [paymentMode, setPaymentMode] = useState<PaymentModeInput>(
+    () => bootstrap.shopSettings.defaultPaymentMethod ?? "CASH"
+  );
+  const [amountReceivedInput, setAmountReceivedInput] = useState<string>("");
+  const [referenceNo, setReferenceNo] = useState<string>("");
+  const [notes, setNotes] = useState<string>("");
+
+  // Save & confirmation state
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(() =>
+    makeIdempotencyKey()
+  );
+  const [saving, setSaving] = useState(false);
+  const [confirmedInvoice, setConfirmedInvoice] =
+    useState<SalesInvoiceDTO | null>(null);
+
+  // Invoice History filters
+  const [histSearch, setHistSearch] = useState("");
+  const [histPaymentStatus, setHistPaymentStatus] = useState("ALL");
+  const [histPaymentMode, setHistPaymentMode] = useState("ALL");
+  const [histLoading, setHistLoading] = useState(false);
+
+  const selectedCustomer = useMemo(
+    () =>
+      bootstrap.customers.find((c) => c._id === selectedCustomerId) ?? null,
+    [bootstrap.customers, selectedCustomerId]
+  );
+
+  const filteredCustomers = useMemo(() => {
+    const q = customerSearch.trim().toLowerCase();
+    if (!q) return bootstrap.customers.slice(0, 12);
+    return bootstrap.customers
+      .filter(
+        (c) =>
+          c.shopName.toLowerCase().includes(q) ||
+          c.phone.toLowerCase().includes(q) ||
+          c.village.toLowerCase().includes(q) ||
+          c.ownerName.toLowerCase().includes(q) ||
+          c.customerCode.toLowerCase().includes(q)
+      )
+      .slice(0, 15);
+  }, [bootstrap.customers, customerSearch]);
+
+  const filteredProducts = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    if (!q) return bootstrap.catalogProducts;
+    return bootstrap.catalogProducts.filter((p) => {
+      if (
+        p.name.toLowerCase().includes(q) ||
+        p.styleCode.toLowerCase().includes(q) ||
+        p.fabricType.toLowerCase().includes(q)
+      ) {
+        return true;
+      }
+      return p.colors.some(
+        (c) =>
+          c.color.toLowerCase().includes(q) ||
+          c.variants.some((v) => v.sku.toLowerCase().includes(q))
+      );
+    });
+  }, [bootstrap.catalogProducts, productSearch]);
+
+  const activeProduct = useMemo(
+    () =>
+      bootstrap.catalogProducts.find((p) => p._id === selectedProductId) ??
+      filteredProducts[0] ??
+      null,
+    [bootstrap.catalogProducts, filteredProducts, selectedProductId]
+  );
+
+  const activeColorOption = useMemo(() => {
+    if (!activeProduct) return null;
+    return (
+      activeProduct.colors.find((c) => c.color === selectedColor) ??
+      activeProduct.colors[0] ??
+      null
+    );
+  }, [activeProduct, selectedColor]);
+
+  const activeSizeSet = useMemo(() => {
+    if (!activeColorOption) return null;
+    return (
+      activeColorOption.sizeSets.find((s) => s._id === selectedSizeSetId) ??
+      activeColorOption.sizeSets[0] ??
+      null
+    );
+  }, [activeColorOption, selectedSizeSetId]);
+
+  // Queued quantities currently in cart by variantId (so stock limits always combine Set + Loose demand!)
+  const queuedQtyByVariantId = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const sl of setCart) {
+      for (const vb of sl.variantBreakdown) {
+        map[vb.productVariantId] =
+          (map[vb.productVariantId] ?? 0) + vb.qtyPerSet * sl.setCount;
+      }
+    }
+    for (const ll of looseCart) {
+      map[ll.productVariantId] =
+        (map[ll.productVariantId] ?? 0) + ll.quantity;
+    }
+    return map;
+  }, [setCart, looseCart]);
+
+  // Authoritative formula mirror for instant POS preview (server still recalculates on POST)
+  const billCalculation = useMemo(() => {
+    if (setCart.length === 0 && looseCart.length === 0) {
+      return null;
+    }
+    try {
+      return calculateWholesaleInvoicePaise({
+        gstEnabled: bootstrap.shopSettings.gstEnabled,
+        taxMode: bootstrap.shopSettings.taxMode,
+        roundOffEnabled: bootstrap.shopSettings.roundOffEnabled,
+        isInterState,
+        sizeSetLines: setCart,
+        looseLines: looseCart,
+        billDiscountType,
+        billDiscountValue: Number(billDiscountValue || 0),
+      });
+    } catch {
+      return null;
+    }
+  }, [
+    setCart,
+    looseCart,
+    bootstrap.shopSettings.gstEnabled,
+    bootstrap.shopSettings.taxMode,
+    bootstrap.shopSettings.roundOffEnabled,
+    isInterState,
+    billDiscountType,
+    billDiscountValue,
+  ]);
+
+  const grandTotalPaise = billCalculation?.grandTotalPaise ?? 0;
+  const amountReceivedPaise =
+    paymentMode === "CREDIT"
+      ? 0
+      : Math.max(0, rupeesToPaise(Number(amountReceivedInput || 0)));
+  const balanceDuePaise = grandTotalPaise - amountReceivedPaise;
+
+  function handleSelectCustomer(c: BillingCustomerOptionDTO) {
+    setSelectedCustomerId(c._id);
+    setDueDate(
+      addDaysISO(
+        invoiceDate,
+        c.paymentTermsDays ?? bootstrap.shopSettings.defaultCreditDays
+      )
+    );
+    setIsInterState(
+      Boolean(
+        c.stateCode &&
+          bootstrap.shopSettings.stateCode &&
+          c.stateCode.trim() !== bootstrap.shopSettings.stateCode.trim()
+      )
+    );
+  }
+
+  function handleSelectProduct(productId: string) {
+    const prod = bootstrap.catalogProducts.find((p) => p._id === productId);
+    setSelectedProductId(productId);
+    if (prod && prod.colors.length > 0) {
+      const q = productSearch.trim().toLowerCase();
+      const matchedColor = q
+        ? prod.colors.find(
+            (c) =>
+              c.color.toLowerCase().includes(q) ||
+              c.variants.some((v) => v.sku.toLowerCase().includes(q))
+          )
+        : undefined;
+      const targetColor = matchedColor ?? prod.colors[0];
+      setSelectedColor(targetColor.color);
+      setSelectedSizeSetId(targetColor.sizeSets[0]?._id ?? "");
+      if (targetColor.sizeSets.length === 0) {
+        setSaleMode("LOOSE");
+      }
+      setLooseQtyInputs({});
+    }
+  }
+
+  function handleSelectColor(colorName: string) {
+    setSelectedColor(colorName);
+    const colorObj = activeProduct?.colors.find((c) => c.color === colorName);
+    setSelectedSizeSetId(colorObj?.sizeSets[0]?._id ?? "");
+    if (colorObj && colorObj.sizeSets.length === 0) {
+      setSaleMode("LOOSE");
+    }
+    setLooseQtyInputs({});
+  }
+
+  function handleProductSearchChange(val: string) {
+    setProductSearch(val);
+    const q = val.trim().toLowerCase();
+    if (!q) return;
+    // Fast-path: if exact SKU match, auto-focus that product & color
+    for (const p of bootstrap.catalogProducts) {
+      for (const c of p.colors) {
+        const skuMatch = c.variants.find((v) => v.sku.toLowerCase() === q);
+        if (skuMatch) {
+          setSelectedProductId(p._id);
+          setSelectedColor(c.color);
+          setSelectedSizeSetId(c.sizeSets[0]?._id ?? "");
+          return;
+        }
+      }
+    }
+  }
+
+  // Remaining available stock for the active size set (accounting for cart!)
+  const activeSetRemainingSets = useMemo(() => {
+    if (!activeSizeSet) return 0;
+    let minSets = Number.POSITIVE_INFINITY;
+    for (const item of activeSizeSet.items) {
+      const remainingPieces = Math.max(
+        0,
+        item.currentStock - (queuedQtyByVariantId[item.productVariantId] ?? 0)
+      );
+      const possible = Math.floor(remainingPieces / Math.max(1, item.qty));
+      if (possible < minSets) minSets = possible;
+    }
+    return Number.isFinite(minSets) ? minSets : 0;
+  }, [activeSizeSet, queuedQtyByVariantId]);
+
+  const parsedSetCount = Math.max(0, Math.trunc(Number(setCountInput || 0)));
+  const effectiveSetGst = bootstrap.shopSettings.gstEnabled
+    ? setGstOverride !== ""
+      ? Number(setGstOverride)
+      : (activeProduct?.gstRate ?? bootstrap.shopSettings.defaultGstRate)
+    : 0;
+
+  const effectiveLooseGst = bootstrap.shopSettings.gstEnabled
+    ? looseGstOverride !== ""
+      ? Number(looseGstOverride)
+      : (activeProduct?.gstRate ?? bootstrap.shopSettings.defaultGstRate)
+    : 0;
+
+  function syncPaymentAmountIfNeeded(
+    nextSetCart: DraftSetLine[],
+    nextLooseCart: DraftLooseLine[],
+    nextMode: PaymentModeInput = paymentMode
+  ) {
+    if (nextMode === "CREDIT") return;
+    if (nextSetCart.length === 0 && nextLooseCart.length === 0) {
+      setAmountReceivedInput("");
+      return;
+    }
+    try {
+      const nextCalc = calculateWholesaleInvoicePaise({
+        gstEnabled: bootstrap.shopSettings.gstEnabled,
+        taxMode: bootstrap.shopSettings.taxMode,
+        roundOffEnabled: bootstrap.shopSettings.roundOffEnabled,
+        isInterState,
+        sizeSetLines: nextSetCart,
+        looseLines: nextLooseCart,
+        billDiscountType,
+        billDiscountValue: Number(billDiscountValue || 0),
+      });
+      // Auto-keep full pay synced when user hasn't entered a custom partial amount
+      const currentPrevTotal = billCalculation?.grandTotalPaise ?? 0;
+      const currentInputPaise = rupeesToPaise(Number(amountReceivedInput || 0));
+      if (!amountReceivedInput || currentInputPaise === currentPrevTotal) {
+        setAmountReceivedInput(String(paiseToRupees(nextCalc.grandTotalPaise)));
+      }
+    } catch {
+      // ignore invalid discount draft during edit
+    }
+  }
+
+  function handleAddSizeSet() {
+    if (!activeProduct || !activeColorOption || !activeSizeSet) return;
+    if (parsedSetCount < 1) {
+      toast({
+        title: "Enter set quantity",
+        description: "Number of sets must be at least 1.",
+        variant: "error",
+      });
+      return;
+    }
+    if (parsedSetCount > activeSetRemainingSets) {
+      toast({
+        title: "Insufficient stock for sets",
+        description: `Only ${activeSetRemainingSets} complete set(s) available after accounting for items already on this bill.`,
+        variant: "error",
+      });
+      return;
+    }
+
+    const discVal = Math.max(0, Number(setDiscountValue || 0));
+    const lineGross = activeSizeSet.finalSetPricePaise * parsedSetCount;
+    if (setDiscountType === "FIXED" && rupeesToPaise(discVal) > lineGross) {
+      toast({
+        title: "Invalid discount",
+        description: "Set discount cannot exceed line gross value.",
+        variant: "error",
+      });
+      return;
+    }
+    if (setDiscountType === "PERCENT" && discVal > 100) {
+      toast({
+        title: "Invalid discount",
+        description: "Percentage discount cannot exceed 100%.",
+        variant: "error",
+      });
+      return;
+    }
+
+    const newLine: DraftSetLine = {
+      uid: `set-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      sizeSetId: activeSizeSet._id,
+      setCode: activeSizeSet.setCode,
+      setName: activeSizeSet.setName,
+      productStyleId: activeProduct._id,
+      styleCode: activeProduct.styleCode,
+      productName: activeProduct.name,
+      color: activeColorOption.color,
+      setCount: parsedSetCount,
+      setRatePaise: activeSizeSet.finalSetPricePaise,
+      gstRate: effectiveSetGst,
+      discountType: setDiscountType,
+      discountValue: setDiscountType === "NONE" ? 0 : discVal,
+      variantBreakdown: activeSizeSet.items.map((it) => ({
+        productVariantId: it.productVariantId,
+        sku: it.sku,
+        size: it.size,
+        qtyPerSet: it.qty,
+        ratePerPiecePaise: it.ratePerPiecePaise,
+        costPerPiecePaise: 0,
+      })),
+    };
+
+    const nextSetCart = [...setCart, newLine];
+    setSetCart(nextSetCart);
+    setSetCountInput("1");
+    setSetDiscountType("NONE");
+    setSetDiscountValue("0");
+    syncPaymentAmountIfNeeded(nextSetCart, looseCart);
+    toast({
+      title: "Size set added",
+      description: `${activeProduct.name} (${activeColorOption.color}) × ${parsedSetCount} ${activeSizeSet.setName}`,
+      variant: "success",
+    });
+  }
+
+  function handleAddLooseSizes() {
+    if (!activeProduct || !activeColorOption) return;
+
+    const picked: Array<{
+      variant: (typeof activeColorOption.variants)[number];
+      qty: number;
+    }> = [];
+
+    for (const variant of activeColorOption.variants) {
+      const qty = Math.trunc(Number(looseQtyInputs[variant._id] || 0));
+      if (qty <= 0) continue;
+      const remaining = Math.max(
+        0,
+        variant.currentStock - (queuedQtyByVariantId[variant._id] ?? 0)
+      );
+      if (qty > remaining) {
+        toast({
+          title: "Insufficient stock",
+          description: `${variant.sku} (${variant.size}) has only ${remaining} piece(s) left available.`,
+          variant: "error",
+        });
+        return;
+      }
+      picked.push({ variant, qty });
+    }
+
+    if (picked.length === 0) {
+      toast({
+        title: "No quantities entered",
+        description: "Enter quantity (1 or more) for at least one shirt size.",
+        variant: "error",
+      });
+      return;
+    }
+
+    const totalPickedGross = picked.reduce(
+      (sum, p) => sum + p.variant.wholesaleRatePaise * p.qty,
+      0
+    );
+    const discVal = Math.max(0, Number(looseDiscountValue || 0));
+    if (
+      looseDiscountType === "FIXED" &&
+      rupeesToPaise(discVal) > totalPickedGross
+    ) {
+      toast({
+        title: "Invalid discount",
+        description: "Discount cannot exceed selected loose items gross value.",
+        variant: "error",
+      });
+      return;
+    }
+    if (looseDiscountType === "PERCENT" && discVal > 100) {
+      toast({
+        title: "Invalid discount",
+        description: "Percentage discount cannot exceed 100%.",
+        variant: "error",
+      });
+      return;
+    }
+
+    // If FIXED discount on multi-size loose selection, split proportionally in ₹ cleanly
+    const fixedTotalPaise =
+      looseDiscountType === "FIXED" ? rupeesToPaise(discVal) : 0;
+    let remainingFixedPaise = fixedTotalPaise;
+
+    const additions: DraftLooseLine[] = picked.map((item, idx) => {
+      const lineGross = item.variant.wholesaleRatePaise * item.qty;
+      let lineDiscType: BillingDiscountType = looseDiscountType;
+      let lineDiscVal = looseDiscountType === "PERCENT" ? discVal : 0;
+
+      if (looseDiscountType === "FIXED" && totalPickedGross > 0) {
+        const sharePaise =
+          idx === picked.length - 1
+            ? Math.min(lineGross, remainingFixedPaise)
+            : Math.min(
+                lineGross,
+                Math.floor((fixedTotalPaise * lineGross) / totalPickedGross)
+              );
+        remainingFixedPaise -= sharePaise;
+        lineDiscVal = paiseToRupees(sharePaise);
+        if (sharePaise === 0) lineDiscType = "NONE";
+      }
+
+      return {
+        uid: `loose-${item.variant._id}-${Date.now()}-${idx}`,
+        productVariantId: item.variant._id,
+        productStyleId: activeProduct._id,
+        sku: item.variant.sku,
+        styleCode: activeProduct.styleCode,
+        productName: activeProduct.name,
+        color: activeColorOption.color,
+        size: item.variant.size,
+        quantity: item.qty,
+        ratePerPiecePaise: item.variant.wholesaleRatePaise,
+        costPerPiecePaise: 0,
+        gstRate: effectiveLooseGst,
+        discountType: lineDiscType,
+        discountValue: lineDiscVal,
+      };
+    });
+
+    const nextLooseCart = [...looseCart, ...additions];
+    setLooseCart(nextLooseCart);
+    setLooseQtyInputs({});
+    setLooseDiscountType("NONE");
+    setLooseDiscountValue("0");
+    syncPaymentAmountIfNeeded(setCart, nextLooseCart);
+
+    const totalPiecesAdded = picked.reduce((s, p) => s + p.qty, 0);
+    toast({
+      title: "Loose shirts added",
+      description: `Added ${totalPiecesAdded} pcs across ${picked.length} size(s) of ${activeProduct.name} (${activeColorOption.color}).`,
+      variant: "success",
+    });
+  }
+
+  function handleRemoveSetLine(uid: string) {
+    const next = setCart.filter((l) => l.uid !== uid);
+    setSetCart(next);
+    syncPaymentAmountIfNeeded(next, looseCart);
+  }
+
+  function handleRemoveLooseLine(uid: string) {
+    const next = looseCart.filter((l) => l.uid !== uid);
+    setLooseCart(next);
+    syncPaymentAmountIfNeeded(setCart, next);
+  }
+
+  function handlePaymentModeChange(nextMode: PaymentModeInput) {
+    setPaymentMode(nextMode);
+    if (nextMode === "CREDIT") {
+      setAmountReceivedInput("0");
+    } else if (grandTotalPaise > 0) {
+      setAmountReceivedInput(String(paiseToRupees(grandTotalPaise)));
+    }
+  }
+
+  async function refreshBootstrapAndHistory(preferCustomerId?: string) {
+    const [bootRes, invRes] = await Promise.all([
+      fetch(
+        `/api/billing/bootstrap${preferCustomerId ? `?customerId=${preferCustomerId}` : ""}`,
+        { cache: "no-store" }
+      ),
+      fetch(`/api/billing/invoices?limit=50`, { cache: "no-store" }),
+    ]);
+    if (bootRes.ok) {
+      const bootData = (await bootRes.json()) as BillingBootstrapDTO;
+      setBootstrap(bootData);
+      if (preferCustomerId) {
+        const match = bootData.customers.find((c) => c._id === preferCustomerId);
+        if (match) handleSelectCustomer(match);
+      }
+    }
+    if (invRes.ok) {
+      const invData = await invRes.json();
+      setInvoices(invData.invoices ?? []);
+      if (invData.summary) setInvoiceSummary(invData.summary);
+    }
+  }
+
+  async function handleSaveInvoice() {
+    if (saving) return;
+    if (!selectedCustomer) {
+      toast({
+        title: "Select a customer",
+        description: "Choose a retail shop or add a new retailer first.",
+        variant: "error",
+      });
+      return;
+    }
+    if (setCart.length === 0 && looseCart.length === 0) {
+      toast({
+        title: "Bill has no items",
+        description: "Add at least one complete size set or loose size item.",
+        variant: "error",
+      });
+      return;
+    }
+    if (!billCalculation) {
+      toast({
+        title: "Check discounts & bill lines",
+        description: "One or more bill discount values are invalid.",
+        variant: "error",
+      });
+      return;
+    }
+    if (paymentMode !== "CREDIT" && amountReceivedPaise <= 0) {
+      toast({
+        title: "Enter amount received",
+        description:
+          "Enter the amount received (> ₹0) or switch Payment Mode to Credit.",
+        variant: "error",
+      });
+      return;
+    }
+    if (amountReceivedPaise > billCalculation.grandTotalPaise) {
+      toast({
+        title: "Amount exceeds bill total",
+        description:
+          "Amount received cannot exceed the final payable invoice amount.",
+        variant: "error",
+      });
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const res = await fetch("/api/billing/invoices", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          customerId: selectedCustomer._id,
+          invoiceDate,
+          dueDate,
+          isInterState,
+          sizeSetLines: setCart.map((s) => ({
+            sizeSetId: s.sizeSetId,
+            setCount: s.setCount,
+            gstRate: bootstrap.shopSettings.gstEnabled ? s.gstRate : 0,
+            discountType: s.discountType,
+            discountValue: s.discountValue,
+          })),
+          looseLines: looseCart.map((l) => ({
+            productVariantId: l.productVariantId,
+            quantity: l.quantity,
+            gstRate: bootstrap.shopSettings.gstEnabled ? l.gstRate : 0,
+            discountType: l.discountType,
+            discountValue: l.discountValue,
+          })),
+          billDiscountType,
+          billDiscountValue:
+            billDiscountType === "NONE" ? 0 : Number(billDiscountValue || 0),
+          paymentMode,
+          amountReceived:
+            paymentMode === "CREDIT" ? 0 : Number(amountReceivedInput || 0),
+          referenceNo,
+          notes,
+          idempotencyKey,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        toast({
+          title: "Could not save invoice",
+          description: data.error || "Please review stock and billing details.",
+          variant: "error",
+        });
+        return;
+      }
+
+      // Only mark saved after MongoDB transaction succeeded!
+      setConfirmedInvoice(data.invoice as SalesInvoiceDTO);
+      toast({
+        title: `Invoice ${data.invoice.invoiceNumber} created`,
+        description: `Saved ${data.invoice.totalPieces} shirt pcs for ${data.invoice.customerName}.`,
+        variant: "success",
+      });
+      await refreshBootstrapAndHistory(selectedCustomer._id);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function handleStartNewInvoice() {
+    setConfirmedInvoice(null);
+    setSetCart([]);
+    setLooseCart([]);
+    setBillDiscountType("NONE");
+    setBillDiscountValue("0");
+    setPaymentMode("CASH");
+    setAmountReceivedInput("");
+    setReferenceNo("");
+    setNotes("");
+    setInvoiceDate(toISODateInput());
+    setDueDate(
+      addDaysISO(
+        toISODateInput(),
+        selectedCustomer?.paymentTermsDays ??
+          bootstrap.shopSettings.defaultCreditDays
+      )
+    );
+    setIdempotencyKey(makeIdempotencyKey());
+  }
+
+  async function handleFilterHistory(
+    nextSearch = histSearch,
+    nextStatus = histPaymentStatus,
+    nextMode = histPaymentMode
+  ) {
+    setHistLoading(true);
+    try {
+      const qs = new URLSearchParams();
+      if (nextSearch.trim()) qs.set("search", nextSearch.trim());
+      if (nextStatus !== "ALL") qs.set("paymentStatus", nextStatus);
+      if (nextMode !== "ALL") qs.set("paymentMode", nextMode);
+      qs.set("limit", "60");
+      const res = await fetch(`/api/billing/invoices?${qs.toString()}`, {
+        cache: "no-store",
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setInvoices(data.invoices ?? []);
+        if (data.summary) setInvoiceSummary(data.summary);
+      }
+    } finally {
+      setHistLoading(false);
+    }
+  }
+
+  function handleCustomerCreated(created: CustomerDTO) {
+    const newOption: BillingCustomerOptionDTO = {
+      _id: created._id,
+      customerCode: created.customerCode,
+      shopName: created.shopName,
+      ownerName: created.ownerName,
+      phone: created.phone,
+      village: created.village,
+      city: created.city,
+      district: created.district,
+      address: created.address,
+      state: created.state,
+      stateCode: created.stateCode,
+      gstin: created.gstin,
+      creditLimitPaise: created.creditLimitPaise,
+      paymentTermsDays: created.paymentTermsDays,
+      outstandingBalancePaise: created.outstandingBalancePaise,
+    };
+    setBootstrap((prev) => ({
+      ...prev,
+      customers: [newOption, ...prev.customers].sort((a, b) =>
+        a.shopName.localeCompare(b.shopName)
+      ),
+    }));
+    handleSelectCustomer(newOption);
+    setCustomerSearch("");
+  }
+
+  // If invoice just saved, show confirmation + printable GST invoice immediately
+  if (confirmedInvoice) {
+    return (
+      <InvoicePrintView
+        invoice={confirmedInvoice}
+        shopSettings={bootstrap.shopSettings}
+        isConfirmation
+        onNewInvoice={handleStartNewInvoice}
+      />
+    );
+  }
+
+  return (
+    <div className="min-w-0 space-y-5">
+      <Tabs
+        value={activeTab}
+        onValueChange={setActiveTab}
+        className="min-w-0 space-y-4"
+      >
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <TabsList className="grid h-auto w-full grid-cols-2 gap-1 rounded-xl border border-[#E4ECF2] bg-white p-1 sm:inline-flex sm:w-auto">
+            {canCreateBill && (
+              <TabsTrigger value="pos" className="min-h-10 gap-1.5 text-xs sm:text-sm">
+                <FilePlus2 className="h-4 w-4 shrink-0" />
+                <span>New Wholesale Bill</span>
+              </TabsTrigger>
+            )}
+            <TabsTrigger value="history" className="min-h-10 gap-1.5 text-xs sm:text-sm">
+              <Receipt className="h-4 w-4 shrink-0" />
+              <span>Invoice History</span>
+              <Badge variant="secondary" className="ml-0.5 text-[11px]">
+                {invoices.length}
+              </Badge>
+            </TabsTrigger>
+          </TabsList>
+
+          {activeTab === "pos" && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <Badge variant="outline" className="font-mono text-xs">
+                Next Ref: {bootstrap.nextInvoicePreviewNumber}
+              </Badge>
+              <Badge
+                variant={
+                  bootstrap.shopSettings.gstEnabled ? "default" : "secondary"
+                }
+                className="text-xs"
+              >
+                {bootstrap.shopSettings.gstEnabled
+                  ? `GST ${bootstrap.shopSettings.taxMode === "INCLUSIVE" ? "Inclusive" : "Exclusive"} • ${isInterState ? "IGST" : "CGST + SGST"}`
+                  : "GST Disabled"}
+              </Badge>
+            </div>
+          )}
+        </div>
+
+        {/* ============================================================ */}
+        {/* TAB 1: WHOLESALE BILLING POS                                  */}
+        {/* ============================================================ */}
+        {canCreateBill && (
+          <TabsContent value="pos" className="min-w-0 space-y-4">
+            {/* Step 1: Billing Header & Customer Selection */}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              <SectionCard
+                className="min-w-0 lg:col-span-5"
+                title="1. Bill Header & Retailer"
+                description="Select retail clothing shop or add a new retailer without leaving billing."
+                action={
+                  canManageCustomers ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setAddCustomerOpen(true)}
+                    >
+                      <UserPlus className="h-3.5 w-3.5" />
+                      Add Retailer
+                    </Button>
+                  ) : null
+                }
+              >
+                <div className="space-y-3.5">
+                  {/* Invoice Ref / Dates */}
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <Label className="text-xs">Invoice No. (Auto)</Label>
+                      <Input
+                        readOnly
+                        value={`${bootstrap.nextInvoicePreviewNumber} (Auto on Save)`}
+                        className="bg-[#F7FAFC] font-mono text-xs text-[#1B679D]"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="pos-inv-date" className="text-xs">
+                        Invoice Date *
+                      </Label>
+                      <Input
+                        id="pos-inv-date"
+                        type="date"
+                        value={invoiceDate}
+                        onChange={(e) => {
+                          setInvoiceDate(e.target.value);
+                          setDueDate(
+                            addDaysISO(
+                              e.target.value,
+                              selectedCustomer?.paymentTermsDays ??
+                                bootstrap.shopSettings.defaultCreditDays
+                            )
+                          );
+                        }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Customer Search & Quick Picker */}
+                  <div className="space-y-2">
+                    <Label htmlFor="pos-cust-search" className="text-xs">
+                      Search Customer by Shop Name, Mobile or Village *
+                    </Label>
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#718096]" />
+                      <Input
+                        id="pos-cust-search"
+                        value={customerSearch}
+                        onChange={(e) => setCustomerSearch(e.target.value)}
+                        placeholder="e.g. Sai Collection or 9876543210..."
+                        className="pl-9"
+                      />
+                    </div>
+
+                    <NativeSelect
+                      aria-label="Select retailer shop"
+                      value={selectedCustomerId}
+                      onChange={(e) => {
+                        const chosen = bootstrap.customers.find(
+                          (c) => c._id === e.target.value
+                        );
+                        if (chosen) handleSelectCustomer(chosen);
+                        else setSelectedCustomerId("");
+                      }}
+                    >
+                      <option value="">
+                        -- Choose Retailer Shop ({bootstrap.customers.length}{" "}
+                        active) --
+                      </option>
+                      {bootstrap.customers.map((c) => (
+                        <option key={c._id} value={c._id}>
+                          {c.shopName} • {c.phone}
+                          {c.village ? ` (${c.village})` : ""} — Due{" "}
+                          {formatPaiseINR(c.outstandingBalancePaise)}
+                        </option>
+                      ))}
+                    </NativeSelect>
+
+                    {customerSearch.trim().length > 0 && (
+                      <div className="max-h-44 space-y-1.5 overflow-y-auto rounded-lg border border-[#E4ECF2] bg-[#F7FAFC] p-2">
+                        {filteredCustomers.length === 0 ? (
+                          <p className="px-2 py-1.5 text-xs text-[#718096]">
+                            No retailer matching &ldquo;{customerSearch}&rdquo;.
+                          </p>
+                        ) : (
+                          filteredCustomers.map((c) => (
+                            <button
+                              key={c._id}
+                              type="button"
+                              onClick={() => {
+                                handleSelectCustomer(c);
+                                setCustomerSearch("");
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition ${
+                                c._id === selectedCustomerId
+                                  ? "border-[#2787C9] bg-[#EAF5FC]"
+                                  : "border-[#E4ECF2] bg-white hover:bg-[#EAF5FC]/50"
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate font-semibold text-[#243447]">
+                                  {c.shopName}
+                                </p>
+                                <p className="truncate text-[11px] text-[#718096]">
+                                  {c.phone}
+                                  {c.village ? ` • ${c.village}` : ""}
+                                  {c.ownerName ? ` • ${c.ownerName}` : ""}
+                                </p>
+                              </div>
+                              <span className="shrink-0 font-semibold tabular-nums text-[#D99B32]">
+                                {formatPaiseINR(c.outstandingBalancePaise)}
+                              </span>
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Selected Retailer Info Box */}
+                  {selectedCustomer ? (
+                    <div className="rounded-xl border border-[#BFE0F5] bg-[#EAF5FC]/60 p-3 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Building2 className="h-3.5 w-3.5 shrink-0 text-[#1B679D]" />
+                            <p className="font-bold text-[#243447]">
+                              {selectedCustomer.shopName}
+                            </p>
+                            <Badge
+                              variant="outline"
+                              className="bg-white font-mono text-[10px]"
+                            >
+                              {selectedCustomer.customerCode}
+                            </Badge>
+                          </div>
+                          {selectedCustomer.ownerName && (
+                            <p className="mt-1 text-[#243447]">
+                              Owner:{" "}
+                              <strong>{selectedCustomer.ownerName}</strong>
+                            </p>
+                          )}
+                          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[#556477]">
+                            {selectedCustomer.village && (
+                              <span className="inline-flex items-center gap-1">
+                                <MapPin className="h-3 w-3 shrink-0" />
+                                {selectedCustomer.village}
+                                {selectedCustomer.district
+                                  ? `, ${selectedCustomer.district}`
+                                  : ""}
+                              </span>
+                            )}
+                            {selectedCustomer.phone && (
+                              <span className="inline-flex items-center gap-1 font-medium text-[#1B679D]">
+                                <Phone className="h-3 w-3 shrink-0" />
+                                {selectedCustomer.phone}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="shrink-0 text-right">
+                          <span className="block text-[10px] font-medium uppercase tracking-wide text-[#718096]">
+                            Outstanding
+                          </span>
+                          <span
+                            className={`text-sm font-bold tabular-nums ${
+                              selectedCustomer.outstandingBalancePaise > 0
+                                ? "text-[#D99B32]"
+                                : "text-[#229B70]"
+                            }`}
+                          >
+                            {formatPaiseINR(
+                              selectedCustomer.outstandingBalancePaise
+                            )}
+                          </span>
+                        </div>
+                      </div>
+
+                      {bootstrap.shopSettings.gstEnabled && (
+                        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[#BFE0F5] pt-2">
+                          <span className="text-[11px] text-[#556477]">
+                            Tax Supply Type:
+                          </span>
+                          <NativeSelect
+                            aria-label="GST supply type"
+                            value={isInterState ? "INTER" : "INTRA"}
+                            onChange={(e) =>
+                              setIsInterState(e.target.value === "INTER")
+                            }
+                            className="h-8 w-auto bg-white text-xs"
+                          >
+                            <option value="INTRA">
+                              Intra-State (CGST + SGST)
+                            </option>
+                            <option value="INTER">Inter-State (IGST)</option>
+                          </NativeSelect>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-[#CBD8E3] bg-[#F7FAFC] p-3 text-center text-xs text-[#718096]">
+                      Select a retail shop above to view village, owner, mobile
+                      &amp; outstanding balance.
+                    </div>
+                  )}
+                </div>
+              </SectionCard>
+
+              {/* Step 2: Product & Size-Set / Loose Shirt Picker */}
+              <SectionCard
+                className="min-w-0 lg:col-span-7"
+                title="2. Add Shirts (Complete Size Set or Loose Sizes)"
+                description="Search by product name, style code, colour, or SKU."
+              >
+                <div className="space-y-4">
+                  {/* Product Search + Selector */}
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                    <div className="relative sm:col-span-6">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#718096]" />
+                      <Input
+                        id="pos-prod-search"
+                        value={productSearch}
+                        onChange={(e) =>
+                          handleProductSearchChange(e.target.value)
+                        }
+                        placeholder="Search Linen, LN001, Black, or SKU..."
+                        className="pl-9"
+                      />
+                    </div>
+                    <div className="sm:col-span-6">
+                      <NativeSelect
+                        aria-label="Select shirt product"
+                        value={activeProduct?._id ?? ""}
+                        onChange={(e) => handleSelectProduct(e.target.value)}
+                      >
+                        {filteredProducts.length === 0 ? (
+                          <option value="">No matching products</option>
+                        ) : (
+                          filteredProducts.map((p) => (
+                            <option key={p._id} value={p._id}>
+                              {p.styleCode} — {p.name} ({p.totalStockPieces} pcs)
+                            </option>
+                          ))
+                        )}
+                      </NativeSelect>
+                    </div>
+                  </div>
+
+                  {!activeProduct ? (
+                    <EmptyState
+                      icon={<Shirt className="h-6 w-6" />}
+                      title="No active products available"
+                      description="Add products and variants in the Product Catalog or adjust your search query."
+                    />
+                  ) : (
+                    <>
+                      {/* Colour Pills */}
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-[#243447]">
+                            Available Colours for {activeProduct.name}
+                          </span>
+                          <span className="text-[11px] text-[#718096]">
+                            HSN {activeProduct.hsnCode} •{" "}
+                            {bootstrap.shopSettings.gstEnabled
+                              ? `Default GST ${activeProduct.gstRate}%`
+                              : "GST Disabled"}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          {activeProduct.colors.map((c) => {
+                            const isSelected =
+                              c.color === activeColorOption?.color;
+                            const totalSetsInColor = c.sizeSets.reduce(
+                              (max, s) =>
+                                Math.max(max, s.availableCompleteSets),
+                              0
+                            );
+                            return (
+                              <button
+                                key={c.color}
+                                type="button"
+                                onClick={() => handleSelectColor(c.color)}
+                                className={`min-h-10 rounded-lg border px-3 py-1.5 text-left text-xs transition ${
+                                  isSelected
+                                    ? "border-[#2787C9] bg-[#EAF5FC] text-[#1B679D] shadow-xs"
+                                    : "border-[#E4ECF2] bg-white text-[#243447] hover:bg-[#F7FAFC]"
+                                }`}
+                              >
+                                <span className="font-semibold">{c.color}</span>
+                                <span className="ml-1.5 text-[11px] text-[#718096]">
+                                  {c.totalStockPieces} pcs
+                                  {c.sizeSets.length > 0
+                                    ? ` • ${totalSetsInColor} sets`
+                                    : ""}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {activeColorOption && (
+                        <>
+                          {/* Type 1 vs Type 2 Segmented Switcher */}
+                          <div className="grid grid-cols-2 gap-2 rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] p-1">
+                            <button
+                              type="button"
+                              onClick={() => setSaleMode("SET")}
+                              className={`flex min-h-10 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition ${
+                                saleMode === "SET"
+                                  ? "bg-[#2787C9] text-white shadow-xs"
+                                  : "text-[#243447] hover:bg-white"
+                              }`}
+                            >
+                              <Layers className="h-3.5 w-3.5 shrink-0" />
+                              <span>Type 1: Complete Size Set</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSaleMode("LOOSE")}
+                              className={`flex min-h-10 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition ${
+                                saleMode === "LOOSE"
+                                  ? "bg-[#2787C9] text-white shadow-xs"
+                                  : "text-[#243447] hover:bg-white"
+                              }`}
+                            >
+                              <Package className="h-3.5 w-3.5 shrink-0" />
+                              <span>Type 2: Loose Size Sale</span>
+                            </button>
+                          </div>
+
+                          {/* ========================================= */}
+                          {/* TYPE 1: COMPLETE SIZE SET BUILDER         */}
+                          {/* ========================================= */}
+                          {saleMode === "SET" ? (
+                            activeColorOption.sizeSets.length === 0 ? (
+                              <div className="rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] p-4 text-center text-xs text-[#718096]">
+                                No active Size Sets configured for{" "}
+                                <strong>
+                                  {activeProduct.name} ({activeColorOption.color}
+                                  )
+                                </strong>
+                                . Switch to{" "}
+                                <button
+                                  type="button"
+                                  className="font-semibold text-[#1B679D] underline"
+                                  onClick={() => setSaleMode("LOOSE")}
+                                >
+                                  Loose Size Sale
+                                </button>{" "}
+                                or create a Size Set first.
+                              </div>
+                            ) : activeSizeSet ? (
+                              <div className="space-y-3.5 rounded-xl border border-[#E4ECF2] bg-[#F7FAFC]/60 p-3.5">
+                                <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+                                  <div className="space-y-1 sm:col-span-7">
+                                    <Label
+                                      htmlFor="pos-sizeset-select"
+                                      className="text-xs"
+                                    >
+                                      Size Set *
+                                    </Label>
+                                    <NativeSelect
+                                      id="pos-sizeset-select"
+                                      value={activeSizeSet._id}
+                                      onChange={(e) =>
+                                        setSelectedSizeSetId(e.target.value)
+                                      }
+                                    >
+                                      {activeColorOption.sizeSets.map((s) => (
+                                        <option key={s._id} value={s._id}>
+                                          {s.setName} (
+                                          {s.items
+                                            .map((i) => `${i.size}${i.qty}`)
+                                            .join(" ")}{" "}
+                                          • {s.totalShirtsPerSet} pcs/set) —{" "}
+                                          {formatPaiseINR(s.finalSetPricePaise)}
+                                        </option>
+                                      ))}
+                                    </NativeSelect>
+                                  </div>
+
+                                  <div className="space-y-1 sm:col-span-5">
+                                    <Label
+                                      htmlFor="pos-set-count"
+                                      className="text-xs"
+                                    >
+                                      Number of Sets (Avail:{" "}
+                                      {activeSetRemainingSets})
+                                    </Label>
+                                    <div className="flex items-center gap-1.5">
+                                      <Button
+                                        type="button"
+                                        size="icon"
+                                        variant="outline"
+                                        aria-label="Decrease sets"
+                                        onClick={() =>
+                                          setSetCountInput(
+                                            String(
+                                              Math.max(1, parsedSetCount - 1)
+                                            )
+                                          )
+                                        }
+                                      >
+                                        <Minus className="h-3.5 w-3.5" />
+                                      </Button>
+                                      <Input
+                                        id="pos-set-count"
+                                        type="number"
+                                        min={1}
+                                        value={setCountInput}
+                                        onChange={(e) =>
+                                          setSetCountInput(e.target.value)
+                                        }
+                                        className="text-center font-semibold tabular-nums"
+                                      />
+                                      <Button
+                                        type="button"
+                                        size="icon"
+                                        variant="outline"
+                                        aria-label="Increase sets"
+                                        onClick={() =>
+                                          setSetCountInput(
+                                            String(parsedSetCount + 1)
+                                          )
+                                        }
+                                      >
+                                        <Plus className="h-3.5 w-3.5" />
+                                      </Button>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {/* Size-wise stock required vs available preview */}
+                                <div className="space-y-1.5">
+                                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                    <span className="font-medium text-[#243447]">
+                                      Size-wise Stock Deduction Preview:
+                                    </span>
+                                    <span className="font-semibold tabular-nums text-[#1B679D]">
+                                      Total Shirts:{" "}
+                                      {parsedSetCount *
+                                        activeSizeSet.totalShirtsPerSet}{" "}
+                                      pcs • Line Gross:{" "}
+                                      {formatPaiseINR(
+                                        activeSizeSet.finalSetPricePaise *
+                                          parsedSetCount
+                                      )}
+                                    </span>
+                                  </div>
+                                  <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
+                                    {activeSizeSet.items.map((item) => {
+                                      const req = item.qty * parsedSetCount;
+                                      const avail = Math.max(
+                                        0,
+                                        item.currentStock -
+                                          (queuedQtyByVariantId[
+                                            item.productVariantId
+                                          ] ?? 0)
+                                      );
+                                      const short = req > avail;
+                                      return (
+                                        <div
+                                          key={item.productVariantId}
+                                          className={`rounded-lg border px-2 py-1.5 text-center text-[11px] tabular-nums ${
+                                            short
+                                              ? "border-[#F1B8B6] bg-[#FDEEEE] text-[#A93532]"
+                                              : "border-[#E4ECF2] bg-white text-[#243447]"
+                                          }`}
+                                        >
+                                          <p className="font-bold">
+                                            {item.size}
+                                          </p>
+                                          <p>
+                                            Req: <strong>{req}</strong>
+                                          </p>
+                                          <p className="text-[10px] opacity-80">
+                                            Avail: {avail}
+                                          </p>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+
+                                {/* Optional Discount + GST + Add CTA */}
+                                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                                  <div className="space-y-1 sm:col-span-3">
+                                    <Label className="text-[11px]">
+                                      Line Discount
+                                    </Label>
+                                    <NativeSelect
+                                      value={setDiscountType}
+                                      onChange={(e) =>
+                                        setSetDiscountType(
+                                          e.target.value as BillingDiscountType
+                                        )
+                                      }
+                                    >
+                                      <option value="NONE">None</option>
+                                      <option value="FIXED">Flat ₹</option>
+                                      <option value="PERCENT">Percent %</option>
+                                    </NativeSelect>
+                                  </div>
+                                  <div className="space-y-1 sm:col-span-3">
+                                    <Label className="text-[11px]">
+                                      Discount Value
+                                    </Label>
+                                    <Input
+                                      type="number"
+                                      min={0}
+                                      step="0.01"
+                                      disabled={setDiscountType === "NONE"}
+                                      value={setDiscountValue}
+                                      onChange={(e) =>
+                                        setSetDiscountValue(e.target.value)
+                                      }
+                                    />
+                                  </div>
+                                  <div className="space-y-1 sm:col-span-3">
+                                    <Label className="text-[11px]">
+                                      GST Slab (%)
+                                    </Label>
+                                    <NativeSelect
+                                      disabled={
+                                        !bootstrap.shopSettings.gstEnabled
+                                      }
+                                      value={
+                                        bootstrap.shopSettings.gstEnabled
+                                          ? String(effectiveSetGst)
+                                          : "0"
+                                      }
+                                      onChange={(e) =>
+                                        setSetGstOverride(e.target.value)
+                                      }
+                                    >
+                                      {buildTaxSelectOptions(
+                                        bootstrap.shopSettings.taxCategories,
+                                        effectiveSetGst
+                                      ).map((opt) => (
+                                        <option
+                                          key={opt.code}
+                                          value={String(opt.gstRate)}
+                                        >
+                                          {opt.label}
+                                        </option>
+                                      ))}
+                                    </NativeSelect>
+                                  </div>
+                                  <div className="flex items-end sm:col-span-3">
+                                    <Button
+                                      type="button"
+                                      onClick={handleAddSizeSet}
+                                      disabled={
+                                        parsedSetCount < 1 ||
+                                        parsedSetCount > activeSetRemainingSets
+                                      }
+                                      className="w-full"
+                                    >
+                                      <Plus className="h-4 w-4" />
+                                      Add Set
+                                    </Button>
+                                  </div>
+                                </div>
+                              </div>
+                            ) : null
+                          ) : (
+                            /* ========================================= */
+                            /* TYPE 2: LOOSE SIZE SALE BUILDER           */
+                            /* ========================================= */
+                            <div className="space-y-3 rounded-xl border border-[#E4ECF2] bg-[#F7FAFC]/60 p-3.5">
+                              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                                {activeColorOption.variants.map((variant) => {
+                                  const remaining = Math.max(
+                                    0,
+                                    variant.currentStock -
+                                      (queuedQtyByVariantId[variant._id] ?? 0)
+                                  );
+                                  const val = Number(
+                                    looseQtyInputs[variant._id] || 0
+                                  );
+                                  const over = val > remaining;
+                                  return (
+                                    <div
+                                      key={variant._id}
+                                      className={`rounded-lg border p-2.5 text-xs ${
+                                        over
+                                          ? "border-[#F1B8B6] bg-[#FDEEEE]"
+                                          : "border-[#E4ECF2] bg-white"
+                                      }`}
+                                    >
+                                      <div className="flex items-center justify-between gap-2">
+                                        <div>
+                                          <span className="text-sm font-bold text-[#243447]">
+                                            Size {variant.size}
+                                          </span>
+                                          <p className="font-mono text-[10px] text-[#718096]">
+                                            {variant.sku}
+                                          </p>
+                                        </div>
+                                        <div className="text-right tabular-nums">
+                                          <p className="font-semibold text-[#1B679D]">
+                                            {formatPaiseINR(
+                                              variant.wholesaleRatePaise
+                                            )}
+                                          </p>
+                                          <p
+                                            className={`text-[10px] ${
+                                              remaining === 0
+                                                ? "font-semibold text-[#D9534F]"
+                                                : "text-[#718096]"
+                                            }`}
+                                          >
+                                            Avail: {remaining} pcs
+                                          </p>
+                                        </div>
+                                      </div>
+
+                                      <div className="mt-2 flex items-center gap-1.5">
+                                        <Button
+                                          type="button"
+                                          size="icon"
+                                          variant="outline"
+                                          className="h-9 w-9 shrink-0"
+                                          aria-label={`Decrease ${variant.size}`}
+                                          disabled={val <= 0}
+                                          onClick={() =>
+                                            setLooseQtyInputs((prev) => ({
+                                              ...prev,
+                                              [variant._id]: String(
+                                                Math.max(0, val - 1)
+                                              ),
+                                            }))
+                                          }
+                                        >
+                                          <Minus className="h-3.5 w-3.5" />
+                                        </Button>
+                                        <Input
+                                          type="number"
+                                          min={0}
+                                          max={remaining}
+                                          placeholder="0"
+                                          aria-label={`Loose quantity for size ${variant.size}`}
+                                          value={
+                                            looseQtyInputs[variant._id] ?? ""
+                                          }
+                                          onChange={(e) =>
+                                            setLooseQtyInputs((prev) => ({
+                                              ...prev,
+                                              [variant._id]: e.target.value,
+                                            }))
+                                          }
+                                          className="h-9 text-center font-semibold tabular-nums"
+                                        />
+                                        <Button
+                                          type="button"
+                                          size="icon"
+                                          variant="outline"
+                                          className="h-9 w-9 shrink-0"
+                                          aria-label={`Increase ${variant.size}`}
+                                          disabled={val >= remaining}
+                                          onClick={() =>
+                                            setLooseQtyInputs((prev) => ({
+                                              ...prev,
+                                              [variant._id]: String(val + 1),
+                                            }))
+                                          }
+                                        >
+                                          <Plus className="h-3.5 w-3.5" />
+                                        </Button>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+
+                              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                                <div className="space-y-1 sm:col-span-3">
+                                  <Label className="text-[11px]">
+                                    Line Discount
+                                  </Label>
+                                  <NativeSelect
+                                    value={looseDiscountType}
+                                    onChange={(e) =>
+                                      setLooseDiscountType(
+                                        e.target.value as BillingDiscountType
+                                      )
+                                    }
+                                  >
+                                    <option value="NONE">None</option>
+                                    <option value="FIXED">Flat ₹</option>
+                                    <option value="PERCENT">Percent %</option>
+                                  </NativeSelect>
+                                </div>
+                                <div className="space-y-1 sm:col-span-3">
+                                  <Label className="text-[11px]">
+                                    Discount Value
+                                  </Label>
+                                  <Input
+                                    type="number"
+                                    min={0}
+                                    step="0.01"
+                                    disabled={looseDiscountType === "NONE"}
+                                    value={looseDiscountValue}
+                                    onChange={(e) =>
+                                      setLooseDiscountValue(e.target.value)
+                                    }
+                                  />
+                                </div>
+                                <div className="space-y-1 sm:col-span-3">
+                                  <Label className="text-[11px]">
+                                    GST Slab (%)
+                                  </Label>
+                                  <NativeSelect
+                                    disabled={
+                                      !bootstrap.shopSettings.gstEnabled
+                                    }
+                                    value={
+                                      bootstrap.shopSettings.gstEnabled
+                                        ? String(effectiveLooseGst)
+                                        : "0"
+                                    }
+                                    onChange={(e) =>
+                                      setLooseGstOverride(e.target.value)
+                                    }
+                                  >
+                                    {buildTaxSelectOptions(
+                                      bootstrap.shopSettings.taxCategories,
+                                      effectiveLooseGst
+                                    ).map((opt) => (
+                                      <option
+                                        key={opt.code}
+                                        value={String(opt.gstRate)}
+                                      >
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                  </NativeSelect>
+                                </div>
+                                <div className="flex items-end sm:col-span-3">
+                                  <Button
+                                    type="button"
+                                    onClick={handleAddLooseSizes}
+                                    className="w-full"
+                                  >
+                                    <Plus className="h-4 w-4" />
+                                    Add Loose
+                                  </Button>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </>
+                  )}
+                </div>
+              </SectionCard>
+            </div>
+
+            {/* Step 3: Bill Items Table + Bill Summary & Payment Settlement */}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+              <SectionCard
+                className="min-w-0 lg:col-span-7"
+                title="3. Bill Items"
+                description="Size sets and loose sizes queued for this wholesale invoice."
+              >
+                {!billCalculation ||
+                (billCalculation.sizeSetLines.length === 0 &&
+                  billCalculation.looseLines.length === 0) ? (
+                  <EmptyState
+                    icon={<ShoppingCart className="h-6 w-6" />}
+                    title="No shirts added to this bill yet"
+                    description="Use Section 2 above to add a Complete Size Set or Loose Sizes."
+                  />
+                ) : (
+                  <>
+                    {/* Mobile Cards (< md) */}
+                    <div className="space-y-2.5 md:hidden">
+                      {billCalculation.sizeSetLines.map((line, idx) => {
+                        const draftUid = setCart[idx]?.uid;
+                        const taxPaise =
+                          line.cgstPaise + line.sgstPaise + line.igstPaise;
+                        return (
+                          <div
+                            key={draftUid || idx}
+                            className="rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] p-3 text-xs"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="font-semibold text-[#243447]">
+                                  {line.productName} ({line.styleCode})
+                                </p>
+                                <p className="text-[#718096]">
+                                  {line.color} • Set: {line.setName} (
+                                  {line.setCount} sets / {line.totalPieces} pcs)
+                                </p>
+                              </div>
+                              <Button
+                                type="button"
+                                size="icon"
+                                variant="outline"
+                                aria-label="Remove item"
+                                onClick={() =>
+                                  draftUid && handleRemoveSetLine(draftUid)
+                                }
+                                className="h-9 w-9 shrink-0 text-[#D9534F]"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </Button>
+                            </div>
+                            <p className="mt-1 font-mono text-[11px] text-[#556477]">
+                              {line.variantBreakdown
+                                .map((vb) => `${vb.size}×${vb.totalQty}`)
+                                .join(", ")}
+                            </p>
+                            <div className="mt-2 grid grid-cols-3 gap-2 border-t border-[#E4ECF2] pt-2 tabular-nums">
+                              <div>
+                                <span className="block text-[10px] text-[#718096]">
+                                  Rate
+                                </span>
+                                <span>{formatPaiseINR(line.setRatePaise)}</span>
+                              </div>
+                              <div>
+                                <span className="block text-[10px] text-[#718096]">
+                                  Disc / Tax
+                                </span>
+                                <span>
+                                  {formatPaiseINR(line.discountPaise)} /{" "}
+                                  {formatPaiseINR(taxPaise)}
+                                </span>
+                              </div>
+                              <div className="text-right">
+                                <span className="block text-[10px] text-[#718096]">
+                                  Total
+                                </span>
+                                <span className="font-bold text-[#243447]">
+                                  {formatPaiseINR(line.lineTotalPaise)}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {billCalculation.looseLines.map((line, idx) => {
+                        const draftUid = looseCart[idx]?.uid;
+                        const taxPaise =
+                          line.cgstPaise + line.sgstPaise + line.igstPaise;
+                        return (
+                          <div
+                            key={draftUid || idx}
+                            className="rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] p-3 text-xs"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <p className="font-semibold text-[#243447]">
+                                  {line.productName} ({line.styleCode})
+                                </p>
+                                <p className="text-[#718096]">
+                                  {line.color} • Loose Size {line.size} (
+                                  {line.quantity} pcs)
+                                </p>
+                              </div>
+                              <Button
+                                type="button"
+                                size="icon"
+                                variant="outline"
+                                aria-label="Remove item"
+                                onClick={() =>
+                                  draftUid && handleRemoveLooseLine(draftUid)
+                                }
+                                className="h-9 w-9 shrink-0 text-[#D9534F]"
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </Button>
+                            </div>
+                            <div className="mt-2 grid grid-cols-3 gap-2 border-t border-[#E4ECF2] pt-2 tabular-nums">
+                              <div>
+                                <span className="block text-[10px] text-[#718096]">
+                                  Rate/Pc
+                                </span>
+                                <span>
+                                  {formatPaiseINR(line.ratePerPiecePaise)}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="block text-[10px] text-[#718096]">
+                                  Disc / Tax
+                                </span>
+                                <span>
+                                  {formatPaiseINR(line.discountPaise)} /{" "}
+                                  {formatPaiseINR(taxPaise)}
+                                </span>
+                              </div>
+                              <div className="text-right">
+                                <span className="block text-[10px] text-[#718096]">
+                                  Total
+                                </span>
+                                <span className="font-bold text-[#243447]">
+                                  {formatPaiseINR(line.lineTotalPaise)}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Desktop Table (>= md) */}
+                    <div className="hidden overflow-x-auto rounded-lg border border-[#E4ECF2] md:block">
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-[#E4ECF2] bg-[#F7FAFC] text-[#718096]">
+                          <tr>
+                            <th className="px-2.5 py-2 font-medium">
+                              Product / Colour
+                            </th>
+                            <th className="px-2.5 py-2 font-medium">
+                              Size Set / Sizes
+                            </th>
+                            <th className="px-2.5 py-2 text-right font-medium">
+                              Sets
+                            </th>
+                            <th className="px-2.5 py-2 text-right font-medium">
+                              Pcs
+                            </th>
+                            <th className="px-2.5 py-2 text-right font-medium">
+                              Rate
+                            </th>
+                            <th className="px-2.5 py-2 text-right font-medium">
+                              Disc
+                            </th>
+                            <th className="px-2.5 py-2 text-right font-medium">
+                              Tax
+                            </th>
+                            <th className="px-2.5 py-2 text-right font-medium">
+                              Line Total
+                            </th>
+                            <th className="px-2 py-2 text-right font-medium">
+                              Del
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#E4ECF2]">
+                          {billCalculation.sizeSetLines.map((line, idx) => {
+                            const draftUid = setCart[idx]?.uid;
+                            const taxPaise =
+                              line.cgstPaise + line.sgstPaise + line.igstPaise;
+                            return (
+                              <tr
+                                key={draftUid || idx}
+                                className="hover:bg-[#F7FAFC]/60"
+                              >
+                                <td className="px-2.5 py-2">
+                                  <p className="font-semibold text-[#243447]">
+                                    {line.productName}
+                                  </p>
+                                  <p className="text-[11px] text-[#718096]">
+                                    {line.styleCode} • {line.color}
+                                  </p>
+                                </td>
+                                <td className="px-2.5 py-2">
+                                  <p className="font-medium text-[#243447]">
+                                    {line.setName}
+                                  </p>
+                                  <p className="font-mono text-[10px] text-[#718096]">
+                                    {line.variantBreakdown
+                                      .map((vb) => `${vb.size}×${vb.totalQty}`)
+                                      .join(", ")}
+                                  </p>
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-2 text-right tabular-nums">
+                                  {line.setCount}
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-2 text-right font-semibold tabular-nums">
+                                  {line.totalPieces}
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-2 text-right tabular-nums">
+                                  {formatPaiseINR(line.setRatePaise)}
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-2 text-right tabular-nums text-[#229B70]">
+                                  {line.discountPaise > 0
+                                    ? `-${formatPaiseINR(line.discountPaise)}`
+                                    : "—"}
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-2 text-right tabular-nums text-[#718096]">
+                                  {formatPaiseINR(taxPaise)} ({line.gstRate}%)
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-2 text-right font-bold tabular-nums text-[#243447]">
+                                  {formatPaiseINR(line.lineTotalPaise)}
+                                </td>
+                                <td className="px-2 py-2 text-right">
+                                  <Button
+                                    type="button"
+                                    size="icon"
+                                    variant="ghost"
+                                    aria-label="Remove set item"
+                                    onClick={() =>
+                                      draftUid && handleRemoveSetLine(draftUid)
+                                    }
+                                    className="h-8 w-8 text-[#D9534F] hover:bg-[#FDEEEE]"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </Button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+
+                          {billCalculation.looseLines.map((line, idx) => {
+                            const draftUid = looseCart[idx]?.uid;
+                            const taxPaise =
+                              line.cgstPaise + line.sgstPaise + line.igstPaise;
+                            return (
+                              <tr
+                                key={draftUid || idx}
+                                className="hover:bg-[#F7FAFC]/60"
+                              >
+                                <td className="px-2.5 py-2">
+                                  <p className="font-semibold text-[#243447]">
+                                    {line.productName}
+                                  </p>
+                                  <p className="text-[11px] text-[#718096]">
+                                    {line.styleCode} • {line.color}
+                                  </p>
+                                </td>
+                                <td className="px-2.5 py-2">
+                                  <p className="font-medium text-[#243447]">
+                                    Loose: Size {line.size}
+                                  </p>
+                                  <p className="font-mono text-[10px] text-[#718096]">
+                                    {line.sku}
+                                  </p>
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-2 text-right text-[#718096]">
+                                  —
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-2 text-right font-semibold tabular-nums">
+                                  {line.quantity}
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-2 text-right tabular-nums">
+                                  {formatPaiseINR(line.ratePerPiecePaise)}
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-2 text-right tabular-nums text-[#229B70]">
+                                  {line.discountPaise > 0
+                                    ? `-${formatPaiseINR(line.discountPaise)}`
+                                    : "—"}
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-2 text-right tabular-nums text-[#718096]">
+                                  {formatPaiseINR(taxPaise)} ({line.gstRate}%)
+                                </td>
+                                <td className="whitespace-nowrap px-2.5 py-2 text-right font-bold tabular-nums text-[#243447]">
+                                  {formatPaiseINR(line.lineTotalPaise)}
+                                </td>
+                                <td className="px-2 py-2 text-right">
+                                  <Button
+                                    type="button"
+                                    size="icon"
+                                    variant="ghost"
+                                    aria-label="Remove loose item"
+                                    onClick={() =>
+                                      draftUid &&
+                                      handleRemoveLooseLine(draftUid)
+                                    }
+                                    className="h-8 w-8 text-[#D9534F] hover:bg-[#FDEEEE]"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </Button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </>
+                )}
+              </SectionCard>
+
+              {/* Step 4: Summary & Payment */}
+              <SectionCard
+                className="min-w-0 lg:col-span-5"
+                title="4. Summary & Payment"
+                description="Review totals, settlement mode & save transactionally."
+              >
+                <div className="space-y-4">
+                  {/* Overall Bill Discount */}
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="space-y-1">
+                      <Label className="text-xs">Bill Discount</Label>
+                      <NativeSelect
+                        value={billDiscountType}
+                        onChange={(e) => {
+                          setBillDiscountType(
+                            e.target.value as BillingDiscountType
+                          );
+                          if (e.target.value === "NONE") {
+                            setBillDiscountValue("0");
+                          }
+                        }}
+                      >
+                        <option value="NONE">No Extra Discount</option>
+                        <option value="FIXED">Flat Bill Discount (₹)</option>
+                        <option value="PERCENT">Bill Discount (%)</option>
+                      </NativeSelect>
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">Discount Value</Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        disabled={billDiscountType === "NONE"}
+                        value={billDiscountValue}
+                        onChange={(e) => setBillDiscountValue(e.target.value)}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Summary Breakdown */}
+                  <div className="rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] p-3.5 text-xs tabular-nums">
+                    <div className="space-y-1.5">
+                      <div className="flex justify-between">
+                        <span className="text-[#718096]">Total Sets</span>
+                        <span className="font-semibold text-[#243447]">
+                          {billCalculation?.totalSetCount ?? 0} set(s)
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-[#718096]">
+                          Total Shirt Pieces
+                        </span>
+                        <span className="font-semibold text-[#243447]">
+                          {billCalculation?.totalPieces ?? 0} pcs
+                        </span>
+                      </div>
+                      <div className="flex justify-between border-t border-[#E4ECF2] pt-1.5">
+                        <span className="text-[#718096]">Gross Amount</span>
+                        <span className="font-medium text-[#243447]">
+                          {formatPaiseINR(
+                            billCalculation?.grossAmountPaise ?? 0
+                          )}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-[#718096]">Discount</span>
+                        <span className="font-medium text-[#229B70]">
+                          -
+                          {formatPaiseINR(billCalculation?.discountPaise ?? 0)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-[#718096]">Taxable Value</span>
+                        <span className="font-medium text-[#243447]">
+                          {formatPaiseINR(
+                            billCalculation?.subtotalTaxablePaise ?? 0
+                          )}
+                        </span>
+                      </div>
+                      {bootstrap.shopSettings.gstEnabled ? (
+                        isInterState ? (
+                          <div className="flex justify-between">
+                            <span className="text-[#718096]">IGST</span>
+                            <span className="font-medium text-[#243447]">
+                              {formatPaiseINR(billCalculation?.igstPaise ?? 0)}
+                            </span>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="flex justify-between">
+                              <span className="text-[#718096]">CGST</span>
+                              <span className="font-medium text-[#243447]">
+                                {formatPaiseINR(
+                                  billCalculation?.cgstPaise ?? 0
+                                )}
+                              </span>
+                            </div>
+                            <div className="flex justify-between">
+                              <span className="text-[#718096]">SGST</span>
+                              <span className="font-medium text-[#243447]">
+                                {formatPaiseINR(
+                                  billCalculation?.sgstPaise ?? 0
+                                )}
+                              </span>
+                            </div>
+                          </>
+                        )
+                      ) : (
+                        <div className="flex justify-between">
+                          <span className="text-[#718096]">GST</span>
+                          <span className="text-[#718096]">Disabled</span>
+                        </div>
+                      )}
+                      <div className="flex justify-between">
+                        <span className="text-[#718096]">Grand Total</span>
+                        <span className="font-medium text-[#243447]">
+                          {formatPaiseINR(
+                            billCalculation?.exactTotalPaise ?? 0
+                          )}
+                        </span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span className="text-[#718096]">Round-off</span>
+                        <span className="text-[#718096]">
+                          {(billCalculation?.roundOffPaise ?? 0) > 0 ? "+" : ""}
+                          {formatPaiseINR(billCalculation?.roundOffPaise ?? 0)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between border-t border-[#CBD8E3] pt-2 text-base font-bold text-[#243447]">
+                        <span>Final Payable</span>
+                        <span className="text-[#1B679D]">
+                          {formatPaiseINR(grandTotalPaise)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Payment Settlement */}
+                  <div className="space-y-3 border-t border-[#E4ECF2] pt-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <Label className="text-xs font-semibold text-[#243447]">
+                        Payment Settlement
+                      </Label>
+                      <div className="flex flex-wrap gap-1">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={grandTotalPaise <= 0}
+                          onClick={() => {
+                            if (paymentMode === "CREDIT") {
+                              setPaymentMode("CASH");
+                            }
+                            setAmountReceivedInput(
+                              String(paiseToRupees(grandTotalPaise))
+                            );
+                          }}
+                          className="h-7 px-2 text-[11px]"
+                        >
+                          Full Pay
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={grandTotalPaise <= 0}
+                          onClick={() => {
+                            if (paymentMode === "CREDIT") {
+                              setPaymentMode("CASH");
+                            }
+                            const halfPaise = Math.round(grandTotalPaise / 2);
+                            setAmountReceivedInput(
+                              String(paiseToRupees(halfPaise))
+                            );
+                          }}
+                          className="h-7 px-2 text-[11px]"
+                        >
+                          50% Partial
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => handlePaymentModeChange("CREDIT")}
+                          className="h-7 px-2 text-[11px]"
+                        >
+                          Full Credit
+                        </Button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <Label htmlFor="pos-pay-mode" className="text-xs">
+                          Payment Mode *
+                        </Label>
+                        <NativeSelect
+                          id="pos-pay-mode"
+                          value={paymentMode}
+                          onChange={(e) =>
+                            handlePaymentModeChange(
+                              e.target.value as PaymentModeInput
+                            )
+                          }
+                        >
+                          <option value="CASH">Cash</option>
+                          <option value="UPI">UPI</option>
+                          <option value="BANK_TRANSFER">Bank Transfer</option>
+                          <option value="CHEQUE">Cheque</option>
+                          <option value="CREDIT">Credit (Pay Later)</option>
+                        </NativeSelect>
+                      </div>
+
+                      <div className="space-y-1">
+                        <Label htmlFor="pos-amt-rec" className="text-xs">
+                          Amount Received (₹)
+                        </Label>
+                        <Input
+                          id="pos-amt-rec"
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          disabled={paymentMode === "CREDIT"}
+                          value={
+                            paymentMode === "CREDIT" ? "0" : amountReceivedInput
+                          }
+                          onChange={(e) =>
+                            setAmountReceivedInput(e.target.value)
+                          }
+                          placeholder="0.00"
+                          className="font-semibold tabular-nums"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <Label htmlFor="pos-ref-no" className="text-xs">
+                          Reference Number
+                        </Label>
+                        <Input
+                          id="pos-ref-no"
+                          value={referenceNo}
+                          onChange={(e) => setReferenceNo(e.target.value)}
+                          placeholder="UPI / UTR / Cheque No."
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="pos-due-date" className="text-xs">
+                          Due Date
+                        </Label>
+                        <Input
+                          id="pos-due-date"
+                          type="date"
+                          value={dueDate}
+                          onChange={(e) => setDueDate(e.target.value)}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <Label htmlFor="pos-remarks" className="text-xs">
+                        Remarks / Dispatch Note
+                      </Label>
+                      <Input
+                        id="pos-remarks"
+                        value={notes}
+                        onChange={(e) => setNotes(e.target.value)}
+                        placeholder="Transport LR #, bundle count, etc."
+                      />
+                    </div>
+
+                    {/* Live Balance Readout */}
+                    <div className="flex items-center justify-between rounded-lg border border-[#E4ECF2] bg-white px-3 py-2.5 text-xs">
+                      <span className="font-medium text-[#718096]">
+                        Balance Due on Bill
+                      </span>
+                      <span
+                        className={`text-sm font-bold tabular-nums ${
+                          balanceDuePaise > 0
+                            ? "text-[#D99B32]"
+                            : balanceDuePaise < 0
+                              ? "text-[#D9534F]"
+                              : "text-[#229B70]"
+                        }`}
+                      >
+                        {formatPaiseINR(balanceDuePaise)}
+                      </span>
+                    </div>
+
+                    {balanceDuePaise < 0 && (
+                      <p className="flex items-center gap-1.5 text-xs text-[#D9534F]">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        Amount received cannot exceed the Final Payable total.
+                      </p>
+                    )}
+
+                    <Button
+                      type="button"
+                      size="lg"
+                      onClick={() => void handleSaveInvoice()}
+                      disabled={
+                        saving ||
+                        !selectedCustomer ||
+                        !billCalculation ||
+                        balanceDuePaise < 0
+                      }
+                      className="w-full"
+                    >
+                      <CheckCircle2 className="h-4 w-4" />
+                      {saving
+                        ? "Saving Transaction..."
+                        : `Save & Issue Invoice (${formatPaiseINR(grandTotalPaise)})`}
+                    </Button>
+                  </div>
+                </div>
+              </SectionCard>
+            </div>
+          </TabsContent>
+        )}
+
+        {/* ============================================================ */}
+        {/* TAB 2: WHOLESALE INVOICE HISTORY                              */}
+        {/* ============================================================ */}
+        <TabsContent value="history" className="min-w-0 space-y-4">
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <StatCard
+              title="Issued Invoices"
+              value={invoiceSummary.totalInvoices}
+              subtitle={`${invoiceSummary.totalPieces.toLocaleString("en-IN")} shirt pcs billed`}
+              icon={Receipt}
+              tone="sky"
+            />
+            <StatCard
+              title="Total Billed"
+              value={formatPaiseINR(invoiceSummary.totalBilledPaise)}
+              subtitle="Net wholesale sales"
+              icon={ShoppingCart}
+              tone="sky"
+            />
+            <StatCard
+              title="Collected"
+              value={formatPaiseINR(invoiceSummary.totalCollectedPaise)}
+              subtitle="Cash / UPI / Bank / Cheque"
+              icon={CheckCircle2}
+              tone="success"
+            />
+            <StatCard
+              title="Pending Credit Due"
+              value={formatPaiseINR(invoiceSummary.totalPendingPaise)}
+              subtitle="Receivable from retailers"
+              icon={CreditCard}
+              tone={
+                invoiceSummary.totalPendingPaise > 0 ? "warning" : "success"
+              }
+            />
+          </div>
+
+          <SectionCard
+            title="Wholesale Invoices"
+            description="Open any invoice to print or save as PDF."
+          >
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-12">
+                <div className="relative lg:col-span-5">
+                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#718096]" />
+                  <Input
+                    value={histSearch}
+                    onChange={(e) => setHistSearch(e.target.value)}
+                    placeholder="Search invoice #, shop name, or mobile..."
+                    className="pl-9"
+                  />
+                </div>
+                <div className="lg:col-span-3">
+                  <NativeSelect
+                    value={histPaymentStatus}
+                    onChange={(e) => setHistPaymentStatus(e.target.value)}
+                  >
+                    <option value="ALL">All Payment Status</option>
+                    <option value="PAID">Paid</option>
+                    <option value="PARTIAL">Partial</option>
+                    <option value="UNPAID">Unpaid (Credit)</option>
+                  </NativeSelect>
+                </div>
+                <div className="lg:col-span-2">
+                  <NativeSelect
+                    value={histPaymentMode}
+                    onChange={(e) => setHistPaymentMode(e.target.value)}
+                  >
+                    <option value="ALL">All Modes</option>
+                    <option value="CASH">Cash</option>
+                    <option value="UPI">UPI</option>
+                    <option value="BANK_TRANSFER">Bank Transfer</option>
+                    <option value="CHEQUE">Cheque</option>
+                    <option value="CREDIT">Credit</option>
+                  </NativeSelect>
+                </div>
+                <div className="lg:col-span-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={histLoading}
+                    onClick={() => void handleFilterHistory()}
+                    className="h-10 w-full"
+                  >
+                    {histLoading ? "Loading..." : "Filter"}
+                  </Button>
+                </div>
+              </div>
+
+              {invoices.length === 0 ? (
+                <EmptyState
+                  icon={<Receipt className="h-6 w-6" />}
+                  title="No matching invoices"
+                  description="Create your first wholesale invoice in the New Wholesale Bill tab or clear active filters."
+                />
+              ) : (
+                <>
+                  {/* Mobile History Cards (< md) */}
+                  <div className="space-y-2.5 md:hidden">
+                    {invoices.map((inv) => (
+                      <div
+                        key={inv._id}
+                        className="rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] p-3.5 text-xs"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <Link
+                              href={`/billing/${inv._id}`}
+                              className="font-mono text-sm font-bold text-[#1B679D] hover:underline"
+                            >
+                              {inv.invoiceNumber}
+                            </Link>
+                            <p className="font-semibold text-[#243447]">
+                              {inv.customerName}
+                            </p>
+                            <p className="text-[11px] text-[#718096]">
+                              {formatDate(inv.invoiceDate)} •{" "}
+                              {inv.paymentMode.replaceAll("_", " ")} •{" "}
+                              {inv.totalPieces} pcs
+                            </p>
+                          </div>
+                          <StatusBadge
+                            status={
+                              inv.status === "CANCELLED"
+                                ? "CANCELLED"
+                                : inv.paymentStatus
+                            }
+                          />
+                        </div>
+                        <div className="mt-2.5 grid grid-cols-3 gap-2 rounded-lg border border-[#E4ECF2] bg-white p-2 tabular-nums">
+                          <div>
+                            <span className="block text-[10px] text-[#718096]">
+                              Bill Total
+                            </span>
+                            <span className="font-bold text-[#243447]">
+                              {formatPaiseINR(inv.grandTotalPaise)}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-[10px] text-[#718096]">
+                              Paid
+                            </span>
+                            <span className="font-semibold text-[#229B70]">
+                              {formatPaiseINR(inv.paidAmountPaise)}
+                            </span>
+                          </div>
+                          <div className="text-right">
+                            <span className="block text-[10px] text-[#718096]">
+                              Balance
+                            </span>
+                            <span
+                              className={`font-bold ${
+                                inv.balanceDuePaise > 0
+                                  ? "text-[#D99B32]"
+                                  : "text-[#229B70]"
+                              }`}
+                            >
+                              {formatPaiseINR(inv.balanceDuePaise)}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="mt-2.5 grid grid-cols-2 gap-2">
+                          <Button asChild size="sm" variant="outline">
+                            <Link href={`/print/invoices/${inv._id}`}>
+                              <Printer className="h-3.5 w-3.5" />
+                              Print View
+                            </Link>
+                          </Button>
+                          <Button asChild size="sm" variant="outline">
+                            <Link href={`/billing/${inv._id}`}>
+                              Invoice Detail
+                            </Link>
+                          </Button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Desktop History Table (>= md) */}
+                  <div className="hidden overflow-x-auto rounded-lg border border-[#E4ECF2] md:block">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-[#E4ECF2] bg-[#F7FAFC] text-[#718096]">
+                        <tr>
+                          <th className="px-3 py-2.5 font-medium">Invoice #</th>
+                          <th className="px-3 py-2.5 font-medium">Date</th>
+                          <th className="px-3 py-2.5 font-medium">
+                            Retail Shop
+                          </th>
+                          <th className="px-3 py-2.5 text-right font-medium">
+                            Sets / Pcs
+                          </th>
+                          <th className="px-3 py-2.5 font-medium">Mode</th>
+                          <th className="px-3 py-2.5 text-right font-medium">
+                            Total
+                          </th>
+                          <th className="px-3 py-2.5 text-right font-medium">
+                            Paid
+                          </th>
+                          <th className="px-3 py-2.5 text-right font-medium">
+                            Balance
+                          </th>
+                          <th className="px-3 py-2.5 font-medium">Status</th>
+                          <th className="px-3 py-2.5 text-right font-medium">
+                            Print
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E4ECF2]">
+                        {invoices.map((inv) => (
+                          <tr key={inv._id} className="hover:bg-[#F7FAFC]/60">
+                            <td className="whitespace-nowrap px-3 py-2.5">
+                              <Link
+                                href={`/billing/${inv._id}`}
+                                className="font-mono font-semibold text-[#1B679D] hover:underline"
+                              >
+                                {inv.invoiceNumber}
+                              </Link>
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2.5 text-[#718096]">
+                              {formatDate(inv.invoiceDate)}
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <Link
+                                href={`/customers/${inv.customerId}`}
+                                className="font-semibold text-[#243447] hover:text-[#1B679D] hover:underline"
+                              >
+                                {inv.customerName}
+                              </Link>
+                              {inv.customerPhone && (
+                                <p className="text-[11px] text-[#718096]">
+                                  {inv.customerPhone}
+                                </p>
+                              )}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums">
+                              {inv.totalSetCount > 0
+                                ? `${inv.totalSetCount} sets • `
+                                : ""}
+                              {inv.totalPieces} pcs
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2.5 text-[#718096]">
+                              {inv.paymentMode.replaceAll("_", " ")}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2.5 text-right font-semibold tabular-nums">
+                              {formatPaiseINR(inv.grandTotalPaise)}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2.5 text-right font-medium tabular-nums text-[#229B70]">
+                              {formatPaiseINR(inv.paidAmountPaise)}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2.5 text-right font-bold tabular-nums">
+                              <span
+                                className={
+                                  inv.balanceDuePaise > 0
+                                    ? "text-[#D99B32]"
+                                    : "text-[#229B70]"
+                                }
+                              >
+                                {formatPaiseINR(inv.balanceDuePaise)}
+                              </span>
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2.5">
+                              <StatusBadge
+                                status={
+                                  inv.status === "CANCELLED"
+                                    ? "CANCELLED"
+                                    : inv.paymentStatus
+                                }
+                              />
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2.5 text-right">
+                              <Button asChild size="sm" variant="outline">
+                                <Link href={`/print/invoices/${inv._id}`}>
+                                  <Printer className="h-3.5 w-3.5" />
+                                  Print
+                                </Link>
+                              </Button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </div>
+          </SectionCard>
+        </TabsContent>
+      </Tabs>
+
+      {/* Add New Retailer Dialog right inside Billing without leaving draft */}
+      <CustomerFormDialog
+        open={addCustomerOpen}
+        onOpenChange={setAddCustomerOpen}
+        editingCustomer={null}
+        onSaved={handleCustomerCreated}
+      />
+    </div>
+  );
+}
