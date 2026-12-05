@@ -190,6 +190,22 @@ export const standaloneSizeSetSchema = z.object({
   isActive: z.boolean().optional().default(true),
 });
 
+export const standaloneSizeSetCreateSchema = standaloneSizeSetSchema
+  .omit({ color: true })
+  .extend({
+    color: z.string().trim().min(1).max(50).optional(),
+    colors: z.array(z.string().trim().min(1).max(50)).min(1).max(50).optional(),
+  })
+  .refine(
+    (data) =>
+      Boolean(data.color && data.color.trim().length > 0) ||
+      (Array.isArray(data.colors) && data.colors.length > 0),
+    {
+      message: "Select at least one colour",
+      path: ["colors"],
+    }
+  );
+
 export const availableSizesSchema = z
   .object({
     defaultSizes: z
@@ -515,6 +531,7 @@ export const billingDiscountTypeEnum = z.enum(["NONE", "FIXED", "PERCENT"]);
 
 export const billingSetLineInputSchema = z.object({
   sizeSetId: objectIdSchema,
+  color: z.string().trim().max(50).optional(),
   setCount: z.number().int().min(1, "Set count must be at least 1").max(10000),
   gstRate: gstSlabSchema.optional(),
   discountType: billingDiscountTypeEnum.optional().default("NONE"),

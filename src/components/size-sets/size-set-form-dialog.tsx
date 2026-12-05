@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
-import { Calculator, Layers, Minus, PackageCheck, Plus } from "lucide-react";
+import { Calculator, Check, Layers, Minus, PackageCheck, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -32,7 +32,11 @@ interface SizeSetFormDialogProps {
   products: HydratedProductDTO[];
   editingSet: StandaloneSizeSetDTO | null;
   initialProductId?: string;
-  onSaved: (sizeSet: StandaloneSizeSetDTO, isEdit: boolean) => void;
+  onSaved: (
+    sizeSet: StandaloneSizeSetDTO,
+    isEdit: boolean,
+    allCreated?: StandaloneSizeSetDTO[]
+  ) => void;
 }
 
 function suggestSetCode(styleCode: string, color: string, setName: string): string {
@@ -124,7 +128,10 @@ export function SizeSetFormDialog({
   const [productStyleId, setProductStyleId] = useState<string>(
     initialProduct?._id ?? ""
   );
-  const [color, setColor] = useState<string>(initialColor);
+  const [selectedColors, setSelectedColors] = useState<string[]>(() =>
+    initialColor ? [initialColor] : []
+  );
+  const color = selectedColors[0] ?? "";
   const [setName, setSetName] = useState<string>(
     editingSet?.name ?? "Standard Set"
   );
@@ -176,11 +183,24 @@ export function SizeSetFormDialog({
   }, [selectedProduct]);
 
   const activeColorVariants = useMemo(() => {
-    if (!selectedProduct || !color) return [];
-    return selectedProduct.variants.filter(
-      (v) => v.isActive && v.color.toLowerCase() === color.toLowerCase()
-    );
-  }, [selectedProduct, color]);
+    if (!selectedProduct || selectedColors.length === 0) return [];
+    const selectedSet = new Set(selectedColors.map((c) => c.toLowerCase()));
+    if (selectedColors.length === 1) {
+      return selectedProduct.variants.filter(
+        (v) => v.isActive && v.color.toLowerCase() === color.toLowerCase()
+      );
+    }
+    // In multi-colour create mode, collect representative variants across selected colours (prefer primary colour)
+    const bySize = new Map<string, (typeof selectedProduct.variants)[number]>();
+    for (const v of selectedProduct.variants) {
+      if (!v.isActive || !selectedSet.has(v.color.toLowerCase())) continue;
+      const sizeKey = v.size.toUpperCase();
+      if (!bySize.has(sizeKey) || v.color.toLowerCase() === color.toLowerCase()) {
+        bySize.set(sizeKey, v);
+      }
+    }
+    return Array.from(bySize.values());
+  }, [selectedProduct, selectedColors, color]);
 
   function handleProductChange(nextProductId: string) {
     setProductStyleId(nextProductId);
@@ -189,7 +209,7 @@ export function SizeSetFormDialog({
       nextProd?.variants.find((v) => v.isActive)?.color ??
       nextProd?.colors[0] ??
       "";
-    setColor(firstActiveColor);
+    setSelectedColors(firstActiveColor ? [firstActiveColor] : []);
     setQtyBySize(buildInitialQtyBySize(nextProd, firstActiveColor, null));
     if (!codeCustom && nextProd && firstActiveColor) {
       setSetCode(suggestSetCode(nextProd.styleCode, firstActiveColor, setName));
@@ -197,7 +217,7 @@ export function SizeSetFormDialog({
   }
 
   function handleColorChange(nextColor: string) {
-    setColor(nextColor);
+    setSelectedColors(nextColor ? [nextColor] : []);
     if (
       editingSet &&
       selectedProduct?._id === editingSet.productStyleId &&
@@ -212,10 +232,74 @@ export function SizeSetFormDialog({
     }
   }
 
+  function toggleCreateColor(targetColor: string) {
+    const exists = selectedColors.some(
+      (c) => c.toLowerCase() === targetColor.toLowerCase()
+    );
+    let nextColors: string[];
+    if (exists) {
+      if (selectedColors.length === 1) return;
+      nextColors = selectedColors.filter(
+        (c) => c.toLowerCase() !== targetColor.toLowerCase()
+      );
+    } else {
+      nextColors = [...selectedColors, targetColor];
+    }
+    setSelectedColors(nextColors);
+
+    // Ensure qtyBySize has entries for any newly exposed sizes
+    if (selectedProduct) {
+      const nextSet = new Set(nextColors.map((c) => c.toLowerCase()));
+      setQtyBySize((prev) => {
+        const next = { ...prev };
+        for (const v of selectedProduct.variants) {
+          if (v.isActive && nextSet.has(v.color.toLowerCase())) {
+            if (next[v.size] === undefined) {
+              next[v.size] = 1;
+            }
+          }
+        }
+        return next;
+      });
+      if (!codeCustom && nextColors[0]) {
+        setSetCode(
+          nextColors.length > 1
+            ? `${selectedProduct.styleCode.trim().toUpperCase().replace(/[^A-Z0-9-]+/g, "") || "STYLE"}-${setName.trim().toUpperCase().replace(/[^A-Z0-9]+/g, "").slice(0, 6) || "SET"}`
+            : suggestSetCode(selectedProduct.styleCode, nextColors[0], setName)
+        );
+      }
+    }
+  }
+
+  function selectAllCreateColors() {
+    if (!selectedProduct || availableColors.length === 0) return;
+    setSelectedColors(availableColors);
+    setQtyBySize((prev) => {
+      const next = { ...prev };
+      for (const v of selectedProduct.variants) {
+        if (v.isActive && next[v.size] === undefined) {
+          next[v.size] = 1;
+        }
+      }
+      return next;
+    });
+    if (!codeCustom) {
+      setSetCode(
+        availableColors.length > 1
+          ? `${selectedProduct.styleCode.trim().toUpperCase().replace(/[^A-Z0-9-]+/g, "") || "STYLE"}-${setName.trim().toUpperCase().replace(/[^A-Z0-9]+/g, "").slice(0, 6) || "SET"}`
+          : suggestSetCode(selectedProduct.styleCode, availableColors[0], setName)
+      );
+    }
+  }
+
   function handleSetNameChange(nextName: string) {
     setSetName(nextName);
     if (!codeCustom && selectedProduct && color) {
-      setSetCode(suggestSetCode(selectedProduct.styleCode, color, nextName));
+      setSetCode(
+        !isEditing && selectedColors.length > 1
+          ? `${selectedProduct.styleCode.trim().toUpperCase().replace(/[^A-Z0-9-]+/g, "") || "STYLE"}-${nextName.trim().toUpperCase().replace(/[^A-Z0-9]+/g, "").slice(0, 6) || "SET"}`
+          : suggestSetCode(selectedProduct.styleCode, color, nextName)
+      );
     }
   }
 
@@ -338,7 +422,9 @@ export function SizeSetFormDialog({
     try {
       const payload = {
         productStyleId,
-        color,
+        ...(isEditing || selectedColors.length <= 1
+          ? { color }
+          : { colors: selectedColors }),
         name: setName.trim(),
         code: setCode.trim().toUpperCase(),
         items: includedItems.map((entry) => ({
@@ -371,11 +457,21 @@ export function SizeSetFormDialog({
         return;
       }
 
-      onSaved(data.sizeSet, isEditing);
+      const createdList: StandaloneSizeSetDTO[] = Array.isArray(data.sizeSets)
+        ? data.sizeSets
+        : [data.sizeSet];
+      onSaved(data.sizeSet, isEditing, createdList);
       onOpenChange(false);
       toast({
-        title: isEditing ? "Size Set updated" : "Size Set created",
-        description: `${data.sizeSet.name} (${data.sizeSet.totalShirtsPerSet} shirts — ${formatPaiseINR(data.sizeSet.finalSetPricePaise)}).`,
+        title: isEditing
+          ? "Size Set updated"
+          : createdList.length > 1
+            ? `${createdList.length} Colour Size Sets created`
+            : "Size Set created",
+        description:
+          createdList.length > 1
+            ? `${setName.trim()} created for ${createdList.map((s) => s.color).join(", ")}.`
+            : `${data.sizeSet.name} (${data.sizeSet.totalShirtsPerSet} shirts — ${formatPaiseINR(data.sizeSet.finalSetPricePaise)}).`,
         variant: "success",
       });
     } finally {
@@ -421,25 +517,95 @@ export function SizeSetFormDialog({
               </NativeSelect>
             </div>
 
-            <div className="space-y-1.5">
-              <Label htmlFor="ss-color">Colour *</Label>
-              <NativeSelect
-                id="ss-color"
-                value={color}
-                onChange={(e) => handleColorChange(e.target.value)}
-                required
-              >
+            {isEditing ? (
+              <div className="space-y-1.5">
+                <Label htmlFor="ss-color">Colour *</Label>
+                <NativeSelect
+                  id="ss-color"
+                  value={color}
+                  onChange={(e) => handleColorChange(e.target.value)}
+                  required
+                >
+                  {availableColors.length === 0 ? (
+                    <option value="">No active colours</option>
+                  ) : (
+                    availableColors.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))
+                  )}
+                </NativeSelect>
+              </div>
+            ) : (
+              <div className="space-y-1.5 sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label>
+                    Colours * ({selectedColors.length} selected)
+                  </Label>
+                  {availableColors.length > 1 && (
+                    <div className="flex items-center gap-2">
+                      {selectedColors.length < availableColors.length && (
+                        <button
+                          type="button"
+                          onClick={selectAllCreateColors}
+                          className="cursor-pointer rounded-md border border-[#BFE0F5] bg-[#EAF5FC] px-2 py-0.5 text-[11px] font-semibold text-[#1B679D] hover:bg-[#D7ECFA]"
+                        >
+                          Select All ({availableColors.length})
+                        </button>
+                      )}
+                      {selectedColors.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleColorChange(selectedColors[0] ?? availableColors[0])
+                          }
+                          className="cursor-pointer rounded-md border border-[#E4ECF2] bg-white px-2 py-0.5 text-[11px] font-medium text-[#718096] hover:bg-[#F7FAFC]"
+                        >
+                          Reset (1)
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
                 {availableColors.length === 0 ? (
-                  <option value="">No active colours</option>
+                  <p className="rounded-lg border border-dashed border-[#E4ECF2] bg-[#F7FAFC] px-3 py-2 text-xs text-[#718096]">
+                    No active colours
+                  </p>
                 ) : (
-                  availableColors.map((c) => (
-                    <option key={c} value={c}>
-                      {c}
-                    </option>
-                  ))
+                  <div className="flex flex-wrap gap-1.5">
+                    {availableColors.map((c) => {
+                      const isSelected = selectedColors.some(
+                        (sc) => sc.toLowerCase() === c.toLowerCase()
+                      );
+                      return (
+                        <button
+                          key={c}
+                          type="button"
+                          onClick={() => toggleCreateColor(c)}
+                          className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                            isSelected
+                              ? "border-[#2787C9] bg-[#EAF5FC] text-[#1B679D]"
+                              : "border-[#E4ECF2] bg-white text-[#243447] hover:bg-[#F7FAFC]"
+                          }`}
+                        >
+                          <span
+                            className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                              isSelected
+                                ? "border-[#2787C9] bg-[#2787C9] text-white"
+                                : "border-[#CBD8E3] bg-white text-transparent"
+                            }`}
+                          >
+                            <Check className="h-3 w-3" />
+                          </span>
+                          {c}
+                        </button>
+                      );
+                    })}
+                  </div>
                 )}
-              </NativeSelect>
-            </div>
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <Label htmlFor="ss-name">Size Set Name *</Label>
@@ -473,7 +639,11 @@ export function SizeSetFormDialog({
             <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
               <div>
                 <h3 className="text-sm font-semibold text-[#243447]">
-                  Set Composition — {selectedProduct?.styleCode || "Style"} ({color || "Colour"})
+                  Set Composition — {selectedProduct?.styleCode || "Style"} (
+                  {!isEditing && selectedColors.length > 1
+                    ? `${selectedColors.length} colours`
+                    : color || "Colour"}
+                  )
                 </h3>
                 <p className="text-xs text-[#718096]">
                   Set quantity per size (leave 0 to exclude a size from this pack).
@@ -747,7 +917,9 @@ export function SizeSetFormDialog({
                 ? "Saving..."
                 : isEditing
                   ? "Save Size Set Changes"
-                  : "Create Size Set"}
+                  : selectedColors.length > 1
+                    ? `Create ${selectedColors.length} Colour Size Sets`
+                    : "Create Size Set"}
             </Button>
           </DialogFooter>
         </form>

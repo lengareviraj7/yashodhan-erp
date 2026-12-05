@@ -34,6 +34,7 @@ import {
   POST as billingInvoicesPost,
 } from "@/app/api/billing/invoices/route";
 import { GET as billingInvoiceDetailGet } from "@/app/api/billing/invoices/[id]/route";
+import { POST as sizeSetsPost } from "@/app/api/size-sets/route";
 import { PUT as settingsPut } from "@/app/api/settings/route";
 
 function setSessionForUser(user: {
@@ -665,5 +666,143 @@ describe("Wholesale Billing / POS Module", () => {
     expect(detail.shopSettings.returnPolicy).toBe(
       "7-day manufacturing defect exchange only."
     );
+  });
+
+  it("exposes sibling-colour SizeSets without altering existing stock data and bills multiple colour sets in one invoice", async () => {
+    const { admin, style, sizeSet, variants, customer, suffix } =
+      await seedBillingContext();
+    setSessionForUser(admin);
+
+    await ShopSettings.updateOne(
+      { key: "DEFAULT" },
+      { $set: { gstEnabled: false, taxMode: "EXCLUSIVE", roundOffEnabled: true } }
+    );
+
+    // Add Blue and Orange variants with existing stock, WITHOUT creating SizeSet docs for them
+    const blueVariants: Record<string, IProductVariant> = {};
+    const orangeVariants: Record<string, IProductVariant> = {};
+    for (const sz of ["S", "M", "L", "XL", "XXL"]) {
+      const rate = variants[sz].wholesaleRatePaise;
+      blueVariants[sz] = await new ProductVariant({
+        productStyleId: style._id,
+        color: "Blue",
+        size: sz,
+        sku: `LN001-${suffix.toUpperCase()}-BLU-${sz}`,
+        costPricePaise: variants[sz].costPricePaise,
+        wholesaleRatePaise: rate + 1000, // ₹10 higher per piece on Blue
+        currentStock: 10,
+        minStockLevel: 5,
+        isActive: true,
+        createdBy: admin._id,
+      }).save();
+
+      orangeVariants[sz] = await new ProductVariant({
+        productStyleId: style._id,
+        color: "Orange",
+        size: sz,
+        sku: `LN001-${suffix.toUpperCase()}-ORG-${sz}`,
+        costPricePaise: variants[sz].costPricePaise,
+        wholesaleRatePaise: rate,
+        currentStock: 8,
+        minStockLevel: 5,
+        isActive: true,
+        createdBy: admin._id,
+      }).save();
+    }
+
+    // Bootstrap MUST project Black's SizeSet onto Blue and Orange using each colour's own stock & rates
+    const bootRes = await billingBootstrapGet(
+      new NextRequest("http://localhost/api/billing/bootstrap")
+    );
+    expect(bootRes.status).toBe(200);
+    const boot = await bootRes.json();
+    const catalogStyle = boot.catalogProducts.find(
+      (p: { _id: string }) => p._id === style._id.toString()
+    );
+    expect(catalogStyle).toBeTruthy();
+
+    const blackOpt = catalogStyle.colors.find(
+      (c: { color: string }) => c.color === "Black"
+    );
+    const blueOpt = catalogStyle.colors.find(
+      (c: { color: string }) => c.color === "Blue"
+    );
+    const orangeOpt = catalogStyle.colors.find(
+      (c: { color: string }) => c.color === "Orange"
+    );
+
+    expect(blackOpt.sizeSets).toHaveLength(1);
+    expect(blueOpt.sizeSets).toHaveLength(1);
+    expect(orangeOpt.sizeSets).toHaveLength(1);
+    expect(blueOpt.sizeSets[0].availableCompleteSets).toBe(10);
+    expect(blueOpt.sizeSets[0].finalSetPricePaise).toBe(175000); // 1700 + 5*10 = ₹1,750
+    expect(orangeOpt.sizeSets[0].availableCompleteSets).toBe(8);
+    expect(orangeOpt.sizeSets[0].finalSetPricePaise).toBe(170000);
+
+    // Bill Black (1 set = ₹1,700) + Blue (2 sets = ₹3,500) + Orange (1 set = ₹1,700) => ₹6,900
+    const invRes = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          invoiceDate: "2026-11-15",
+          sizeSetLines: [
+            { sizeSetId: blackOpt.sizeSets[0]._id, color: "Black", setCount: 1 },
+            { sizeSetId: blueOpt.sizeSets[0]._id, color: "Blue", setCount: 2 },
+            { sizeSetId: orangeOpt.sizeSets[0]._id, color: "Orange", setCount: 1 },
+          ],
+          paymentMode: "CREDIT",
+          amountReceived: 0,
+        }),
+      })
+    );
+
+    expect(invRes.status).toBe(201);
+    const invBody = await invRes.json();
+    expect(invBody.invoice.totalSetCount).toBe(4);
+    expect(invBody.invoice.totalPieces).toBe(20);
+    expect(invBody.invoice.grandTotalPaise).toBe(690000);
+    expect(invBody.invoice.sizeSetLines.map((l: { color: string }) => l.color)).toEqual([
+      "Black",
+      "Blue",
+      "Orange",
+    ]);
+
+    // Verify stock deducted independently per colour
+    const freshBlackL = await ProductVariant.findById(variants.L._id).lean();
+    const freshBlueL = await ProductVariant.findById(blueVariants.L._id).lean();
+    const freshOrangeL = await ProductVariant.findById(orangeVariants.L._id).lean();
+    expect(freshBlackL?.currentStock).toBe(14); // 15 - 1
+    expect(freshBlueL?.currentStock).toBe(8); // 10 - 2
+    expect(freshOrangeL?.currentStock).toBe(7); // 8 - 1
+
+    // Also verify SizeSet creation API supports creating multiple colours at once
+    const multiSetRes = await sizeSetsPost(
+      new Request("http://localhost/api/size-sets", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          productStyleId: style._id.toString(),
+          colors: ["Black", "Blue", "Orange"],
+          name: "3-Pc Core Ratio",
+          code: `CORE3-${suffix.toUpperCase()}`,
+          items: [
+            { size: "M", qty: 1 },
+            { size: "L", qty: 1 },
+            { size: "XL", qty: 1 },
+          ],
+          isDefault: false,
+          isActive: true,
+        }),
+      })
+    );
+    expect(multiSetRes.status).toBe(201);
+    const multiSetBody = await multiSetRes.json();
+    expect(multiSetBody.sizeSets).toHaveLength(3);
+    expect(
+      multiSetBody.sizeSets.map((s: { color: string }) => s.color)
+    ).toEqual(["Black", "Blue", "Orange"]);
+    expect(sizeSet._id).toBeTruthy();
   });
 });

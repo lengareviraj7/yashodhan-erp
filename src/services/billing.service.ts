@@ -67,6 +67,7 @@ export interface BillingSizeSetDTO {
   setCode: string;
   color: string;
   isDefault: boolean;
+  isInherited?: boolean;
   totalShirtsPerSet: number;
   computedSetPricePaise: number;
   discountAmountPaise: number;
@@ -468,6 +469,54 @@ export function serializeSalesInvoice(
   return dto;
 }
 
+function buildBillingSizeSetDTO(params: {
+  sizeSet: ISizeSet;
+  colorName: string;
+  resolvedItems: BillingSizeSetDTO["items"];
+  defaultSizes?: readonly string[];
+  isInherited?: boolean;
+}): BillingSizeSetDTO {
+  const { sizeSet, colorName, resolvedItems, defaultSizes, isInherited } = params;
+  const sortedItems = [...resolvedItems].sort((a, b) =>
+    compareShirtSizes(a.size, b.size, defaultSizes)
+  );
+
+  const pricing = calculateSizeSetPricingPaise({
+    items: sortedItems.map((it) => ({
+      wholesaleRatePaise: it.ratePerPiecePaise,
+      qty: it.qty,
+    })),
+    discountType: sizeSet.discountType,
+    discountPaise: sizeSet.discountPaise,
+    discountPercentBps: sizeSet.discountPercentBps,
+  });
+
+  const avail = calculateAvailableCompleteSets(
+    sortedItems.map((it) => ({
+      size: it.size,
+      qty: it.qty,
+      currentStock: it.currentStock,
+      isVariantActive: true,
+    }))
+  );
+
+  return {
+    _id: sizeSet._id.toString(),
+    setName: sizeSet.setName,
+    setCode: sizeSet.setCode || "",
+    color: colorName,
+    isDefault: Boolean(sizeSet.isDefault),
+    ...(isInherited ? { isInherited: true } : {}),
+    totalShirtsPerSet: sortedItems.reduce((sum, it) => sum + it.qty, 0),
+    computedSetPricePaise: pricing.calculatedSetPricePaise,
+    discountAmountPaise: pricing.discountAmountPaise,
+    finalSetPricePaise: pricing.finalSetPricePaise,
+    availableCompleteSets: avail.availableCompleteSets,
+    limitingSize: avail.limitingSize,
+    items: sortedItems,
+  };
+}
+
 export async function getBillingBootstrapData(params: {
   role: UserRole;
   customerId?: string;
@@ -538,11 +587,17 @@ export async function getBillingBootstrapData(params: {
   }
 
   const setsByStyleAndColor = new Map<string, ISizeSet[]>();
+  const setsByStyle = new Map<string, ISizeSet[]>();
   for (const s of rawSizeSets) {
-    const key = `${s.productStyleId.toString()}::${s.color.trim().toLowerCase()}`;
-    const list = setsByStyleAndColor.get(key) ?? [];
-    list.push(s as ISizeSet);
-    setsByStyleAndColor.set(key, list);
+    const styleKey = s.productStyleId.toString();
+    const colorKey = `${styleKey}::${s.color.trim().toLowerCase()}`;
+    const colorList = setsByStyleAndColor.get(colorKey) ?? [];
+    colorList.push(s as ISizeSet);
+    setsByStyleAndColor.set(colorKey, colorList);
+
+    const styleList = setsByStyle.get(styleKey) ?? [];
+    styleList.push(s as ISizeSet);
+    setsByStyle.set(styleKey, styleList);
   }
 
   const catalogProducts: BillingProductCatalogDTO[] = [];
@@ -578,6 +633,8 @@ export async function getBillingBootstrapData(params: {
         ) ?? [];
 
       const sizeSets: BillingSizeSetDTO[] = [];
+      const seenSetNames = new Set<string>();
+
       for (const s of matchingSets) {
         const resolvedItems: BillingSizeSetDTO["items"] = [];
         let validSet = true;
@@ -602,43 +659,56 @@ export async function getBillingBootstrapData(params: {
 
         if (!validSet || resolvedItems.length === 0) continue;
 
-        resolvedItems.sort((a, b) =>
-          compareShirtSizes(a.size, b.size, settings.defaultSizes)
+        seenSetNames.add(s.setName.trim().toLowerCase());
+        sizeSets.push(
+          buildBillingSizeSetDTO({
+            sizeSet: s,
+            colorName,
+            resolvedItems,
+            defaultSizes: settings.defaultSizes,
+          })
         );
+      }
 
-        const pricing = calculateSizeSetPricingPaise({
-          items: resolvedItems.map((it) => ({
-            wholesaleRatePaise: it.ratePerPiecePaise,
-            qty: it.qty,
-          })),
-          discountType: s.discountType,
-          discountPaise: s.discountPaise,
-          discountPercentBps: s.discountPercentBps,
-        });
+      // Also project compatible SizeSets configured on sibling colours of the same style
+      // so every colour with matching active sizes can be billed as a Complete Size Set
+      // without requiring duplicate SizeSet setup or altering existing stock records.
+      const styleTemplateSets = setsByStyle.get(styleIdStr) ?? [];
+      for (const s of styleTemplateSets) {
+        const nameKey = s.setName.trim().toLowerCase();
+        if (seenSetNames.has(nameKey)) continue;
 
-        const avail = calculateAvailableCompleteSets(
-          resolvedItems.map((it) => ({
-            size: it.size,
-            qty: it.qty,
-            currentStock: it.currentStock,
-            isVariantActive: true,
-          }))
+        const resolvedItems: BillingSizeSetDTO["items"] = [];
+        let validSet = true;
+
+        for (const item of s.items) {
+          const matchedVariant = variantBySize.get(item.size.trim().toUpperCase());
+          if (!matchedVariant || matchedVariant.isDeleted || !matchedVariant.isActive) {
+            validSet = false;
+            break;
+          }
+          resolvedItems.push({
+            productVariantId: matchedVariant._id.toString(),
+            sku: matchedVariant.sku,
+            size: matchedVariant.size,
+            qty: item.qty,
+            currentStock: matchedVariant.currentStock,
+            ratePerPiecePaise: matchedVariant.wholesaleRatePaise,
+          });
+        }
+
+        if (!validSet || resolvedItems.length === 0) continue;
+
+        seenSetNames.add(nameKey);
+        sizeSets.push(
+          buildBillingSizeSetDTO({
+            sizeSet: s,
+            colorName,
+            resolvedItems,
+            defaultSizes: settings.defaultSizes,
+            isInherited: true,
+          })
         );
-
-        sizeSets.push({
-          _id: s._id.toString(),
-          setName: s.setName,
-          setCode: s.setCode || "",
-          color: colorName,
-          isDefault: Boolean(s.isDefault),
-          totalShirtsPerSet: resolvedItems.reduce((sum, it) => sum + it.qty, 0),
-          computedSetPricePaise: pricing.calculatedSetPricePaise,
-          discountAmountPaise: pricing.discountAmountPaise,
-          finalSetPricePaise: pricing.finalSetPricePaise,
-          availableCompleteSets: avail.availableCompleteSets,
-          limitingSize: avail.limitingSize,
-          items: resolvedItems,
-        });
       }
 
       const totalColorStock = sortedVariants.reduce(
@@ -879,6 +949,7 @@ export interface CreateWholesaleInvoiceInput {
   isInterState?: boolean;
   sizeSetLines: Array<{
     sizeSetId: string;
+    color?: string;
     setCount: number;
     gstRate?: number;
     discountType?: BillingDiscountType;
@@ -1070,7 +1141,7 @@ export async function createWholesaleInvoice(params: {
 
   const setLineInputs = [];
   for (const sInput of input.sizeSetLines) {
-    const sizeSet = await SizeSet.findOne({
+    let sizeSet = await SizeSet.findOne({
       _id: sInput.sizeSetId,
       isDeleted: false,
     })
@@ -1087,23 +1158,92 @@ export async function createWholesaleInvoice(params: {
     }
     const style = await getActiveStyle(sizeSet.productStyleId);
 
+    const requestedColor = sInput.color?.trim() || sizeSet.color;
+    const isSameColor =
+      requestedColor.toLowerCase() === sizeSet.color.trim().toLowerCase();
+
+    // If billing another colour using a sibling colour's SizeSet template, prefer an explicit
+    // active SizeSet for that target colour if one exists; otherwise map sizes to target colour's variants.
+    if (!isSameColor) {
+      const explicitTargetSet = await SizeSet.findOne({
+        productStyleId: style._id,
+        color: new RegExp(`^${escapeRegex(requestedColor)}$`, "i"),
+        setName: new RegExp(`^${escapeRegex(sizeSet.setName.trim())}$`, "i"),
+        isDeleted: false,
+        isActive: true,
+      })
+        .session(session)
+        .lean();
+      if (explicitTargetSet) {
+        sizeSet = explicitTargetSet;
+      }
+    }
+
+    const useDirectVariantIds =
+      requestedColor.toLowerCase() === sizeSet.color.trim().toLowerCase();
+
+    let resolvedLineColor = sizeSet.color;
     const breakdown = [];
-    for (const item of sizeSet.items) {
-      const variant = await getActiveVariant(item.productVariantId);
-      if (variant.productStyleId.toString() !== style._id.toString()) {
+
+    if (useDirectVariantIds) {
+      for (const item of sizeSet.items) {
+        const variant = await getActiveVariant(item.productVariantId);
+        if (variant.productStyleId.toString() !== style._id.toString()) {
+          throw new ApiError(
+            400,
+            `Variant ${variant.sku} does not belong to size set "${sizeSet.setName}"`
+          );
+        }
+        breakdown.push({
+          productVariantId: variant._id.toString(),
+          sku: variant.sku,
+          size: variant.size,
+          qtyPerSet: item.qty,
+          ratePerPiecePaise: variant.wholesaleRatePaise,
+          costPerPiecePaise: variant.costPricePaise,
+        });
+      }
+    } else {
+      const colorVariants = await ProductVariant.find({
+        productStyleId: style._id,
+        isDeleted: false,
+        isActive: true,
+      })
+        .session(session)
+        .lean();
+      const matchingColorVariants = colorVariants.filter(
+        (v) => v.color.trim().toLowerCase() === requestedColor.toLowerCase()
+      );
+      if (matchingColorVariants.length === 0) {
         throw new ApiError(
           400,
-          `Variant ${variant.sku} does not belong to size set "${sizeSet.setName}"`
+          `Colour "${requestedColor}" has no active variants for ${style.styleCode}`
         );
       }
-      breakdown.push({
-        productVariantId: variant._id.toString(),
-        sku: variant.sku,
-        size: variant.size,
-        qtyPerSet: item.qty,
-        ratePerPiecePaise: variant.wholesaleRatePaise,
-        costPerPiecePaise: variant.costPricePaise,
-      });
+      resolvedLineColor = matchingColorVariants[0].color;
+      const variantBySize = new Map<string, IProductVariant>();
+      for (const v of matchingColorVariants) {
+        variantCache.set(v._id.toString(), v as IProductVariant);
+        variantBySize.set(v.size.trim().toUpperCase(), v as IProductVariant);
+      }
+
+      for (const item of sizeSet.items) {
+        const variant = variantBySize.get(item.size.trim().toUpperCase());
+        if (!variant) {
+          throw new ApiError(
+            400,
+            `Size "${item.size}" in size set "${sizeSet.setName}" is not available for ${style.styleCode} (${resolvedLineColor})`
+          );
+        }
+        breakdown.push({
+          productVariantId: variant._id.toString(),
+          sku: variant.sku,
+          size: variant.size,
+          qtyPerSet: item.qty,
+          ratePerPiecePaise: variant.wholesaleRatePaise,
+          costPerPiecePaise: variant.costPricePaise,
+        });
+      }
     }
 
     const catalogPricing = calculateSizeSetPricingPaise({
@@ -1129,7 +1269,7 @@ export async function createWholesaleInvoice(params: {
       productStyleId: style._id.toString(),
       styleCode: style.styleCode,
       productName: style.name,
-      color: sizeSet.color,
+      color: resolvedLineColor,
       setCount: sInput.setCount,
       setRatePaise: catalogPricing.finalSetPricePaise,
       gstRate: lineGstRate,

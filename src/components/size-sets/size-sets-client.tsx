@@ -154,16 +154,24 @@ export function SizeSetsClient({
     setFormOpen(true);
   }
 
-  function handleSaved(saved: StandaloneSizeSetDTO, isEdit: boolean) {
+  function handleSaved(
+    saved: StandaloneSizeSetDTO,
+    isEdit: boolean,
+    allCreated?: StandaloneSizeSetDTO[]
+  ) {
+    const incoming =
+      allCreated && allCreated.length > 0 ? allCreated : [saved];
     setSizeSets((prev) => {
       // If saved became default, clear isDefault on sibling sets of same style+color
       const cleared = prev.map((item) => {
-        if (
-          saved.isDefault &&
-          item._id !== saved._id &&
-          item.productStyleId === saved.productStyleId &&
-          item.color.toLowerCase() === saved.color.toLowerCase()
-        ) {
+        const matchedDefault = incoming.find(
+          (inc) =>
+            inc.isDefault &&
+            item._id !== inc._id &&
+            item.productStyleId === inc.productStyleId &&
+            item.color.toLowerCase() === inc.color.toLowerCase()
+        );
+        if (matchedDefault) {
           return { ...item, isDefault: false };
         }
         return item;
@@ -171,7 +179,7 @@ export function SizeSetsClient({
       if (isEdit) {
         return cleared.map((item) => (item._id === saved._id ? saved : item));
       }
-      return [saved, ...cleared];
+      return [...incoming, ...cleared];
     });
   }
 

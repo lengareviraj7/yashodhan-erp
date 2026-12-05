@@ -2,9 +2,12 @@
 
 import React, { useMemo, useState } from "react";
 import {
+  Check,
   Copy,
   ImagePlus,
+  Layers,
   Lock,
+  Minus,
   Plus,
   Shirt,
   Trash2,
@@ -27,6 +30,7 @@ import {
 import { useToast } from "@/components/ui/toast";
 import { formatPaiseINR, paiseToRupees, rupeesToPaise } from "@/lib/format";
 import {
+  calculateSizeSetPricingPaise,
   compareShirtSizes,
   suggestShortVariantSku,
 } from "@/lib/domain/product-pricing";
@@ -45,6 +49,7 @@ import {
 } from "@/lib/domain/settings-defaults";
 import type { HydratedProductDTO } from "@/services/product.service";
 import type { ProductStyleStatus } from "@/models/ProductStyle";
+import type { SizeSetDiscountType } from "@/models/SizeSet";
 
 export interface VariantFormRow {
   _id?: string;
@@ -76,7 +81,14 @@ interface ProductFormState {
   gstRate: number;
   colors: string[];
   variants: VariantFormRow[];
-  createStarterSetOnCreate: boolean;
+  createSetEnabled: boolean;
+  setName: string;
+  setColors: string[];
+  setColorsSynced: boolean;
+  setQtyBySize: Record<string, number>;
+  setDiscountType: SizeSetDiscountType;
+  setDiscountValue: string;
+  setIsDefault: boolean;
 }
 
 function buildInitialVariantRows(
@@ -145,6 +157,19 @@ function buildFormStateFromProduct(
       defaults.defaultGstRate
     );
 
+    const initialVariants = firstColor
+      ? buildInitialVariantRows(
+          "STYLE",
+          firstColor,
+          defaults.defaultSizes,
+          defaults.defaultLowStockThreshold
+        )
+      : [];
+    const initialSetQty: Record<string, number> = {};
+    for (const v of initialVariants) {
+      initialSetQty[v.size] = 1;
+    }
+
     return {
       name: "",
       styleCode: "",
@@ -158,16 +183,29 @@ function buildFormStateFromProduct(
       hsnCode: defaultHsn,
       gstRate: defaults.defaultGstRate,
       colors: initialColors,
-      variants: firstColor
-        ? buildInitialVariantRows(
-            "STYLE",
-            firstColor,
-            defaults.defaultSizes,
-            defaults.defaultLowStockThreshold
-          )
-        : [],
-      createStarterSetOnCreate: false,
+      variants: initialVariants,
+      createSetEnabled: false,
+      setName: "Standard Set",
+      setColors: initialColors,
+      setColorsSynced: true,
+      setQtyBySize: initialSetQty,
+      setDiscountType: "NONE",
+      setDiscountValue: "0",
+      setIsDefault: true,
     };
+  }
+
+  const editColors =
+    product.colors.length > 0
+      ? [...product.colors]
+      : defaults.availableColors[0]
+        ? [defaults.availableColors[0]]
+        : [];
+  const editSetQty: Record<string, number> = {};
+  for (const v of product.variants) {
+    if (v.isActive && editSetQty[v.size] === undefined) {
+      editSetQty[v.size] = 1;
+    }
   }
 
   return {
@@ -182,12 +220,7 @@ function buildFormStateFromProduct(
     fitType: product.fitType,
     hsnCode: product.hsnCode || resolveDefaultTaxHsn(defaults.taxCategories, product.gstRate ?? defaults.defaultGstRate),
     gstRate: product.gstRate ?? defaults.defaultGstRate,
-    colors:
-      product.colors.length > 0
-        ? [...product.colors]
-        : defaults.availableColors[0]
-          ? [defaults.availableColors[0]]
-          : [],
+    colors: editColors,
     variants: product.variants.map((v) => ({
       _id: v._id,
       color: v.color,
@@ -203,7 +236,14 @@ function buildFormStateFromProduct(
       minStockLevel: v.minStockLevel,
       isActive: v.isActive,
     })),
-    createStarterSetOnCreate: false,
+    createSetEnabled: false,
+    setName: "Standard Set",
+    setColors: editColors,
+    setColorsSynced: true,
+    setQtyBySize: editSetQty,
+    setDiscountType: "NONE",
+    setDiscountValue: "0",
+    setIsDefault: product.sizeSets.length === 0,
   };
 }
 
@@ -455,11 +495,22 @@ export function ProductFormDialog({
       template
     );
 
-    setForm((prev) => ({
-      ...prev,
-      colors: [...prev.colors, colorName],
-      variants: [...prev.variants, ...newRows],
-    }));
+    setForm((prev) => {
+      const nextColors = [...prev.colors, colorName];
+      const nextSetQty = { ...prev.setQtyBySize };
+      for (const r of newRows) {
+        if (nextSetQty[r.size] === undefined) {
+          nextSetQty[r.size] = 1;
+        }
+      }
+      return {
+        ...prev,
+        colors: nextColors,
+        variants: [...prev.variants, ...newRows],
+        setColors: prev.setColorsSynced ? nextColors : prev.setColors,
+        setQtyBySize: nextSetQty,
+      };
+    });
     setActiveColor(colorName);
     setNewColorInput("");
   }
@@ -494,6 +545,9 @@ export function ProductFormDialog({
       colors: remainingColors,
       variants: prev.variants.filter(
         (v) => v.color.toLowerCase() !== colorToRemove.toLowerCase()
+      ),
+      setColors: prev.setColors.filter(
+        (c) => c.toLowerCase() !== colorToRemove.toLowerCase()
       ),
     }));
     if (activeColor === colorToRemove && remainingColors.length > 0) {
@@ -534,6 +588,10 @@ export function ProductFormDialog({
     setForm((prev) => ({
       ...prev,
       variants: [...prev.variants, newRow],
+      setQtyBySize:
+        prev.setQtyBySize[size] === undefined
+          ? { ...prev.setQtyBySize, [size]: 1 }
+          : prev.setQtyBySize,
     }));
     setAddSizeChoice("");
     setCustomSizeInput("");
@@ -635,6 +693,118 @@ export function ProductFormDialog({
     }
   }
 
+  const effectiveSetColors = useMemo(() => {
+    const picked = form.colors.filter((c) =>
+      form.setColors.some((sc) => sc.toLowerCase() === c.toLowerCase())
+    );
+    return picked.length > 0 ? picked : form.colors;
+  }, [form.colors, form.setColors]);
+
+  const activeProductSetSizes = useMemo(() => {
+    const colorSet = new Set(effectiveSetColors.map((c) => c.toLowerCase()));
+    const sizes = new Set<string>();
+    for (const v of form.variants) {
+      if (v.isActive && colorSet.has(v.color.toLowerCase())) {
+        sizes.add(v.size.toUpperCase());
+      }
+    }
+    return Array.from(sizes).sort((a, b) =>
+      compareShirtSizes(a, b, defaultSizes)
+    );
+  }, [form.variants, effectiveSetColors, defaultSizes]);
+
+  const includedSetItems = useMemo(
+    () =>
+      activeProductSetSizes
+        .map((size) => ({
+          size,
+          qty: Math.max(0, Math.trunc(form.setQtyBySize[size] ?? 0)),
+        }))
+        .filter((entry) => entry.qty > 0),
+    [activeProductSetSizes, form.setQtyBySize]
+  );
+
+  const totalShirtsPerSet = useMemo(
+    () => includedSetItems.reduce((sum, entry) => sum + entry.qty, 0),
+    [includedSetItems]
+  );
+
+  const previewSetColor = effectiveSetColors[0] ?? activeColor;
+  const parsedSetDiscountNum = Number(form.setDiscountValue || 0);
+  const validSetDiscountNum = Number.isFinite(parsedSetDiscountNum)
+    ? Math.max(0, parsedSetDiscountNum)
+    : 0;
+
+  const previewSetPricing = useMemo(() => {
+    const rateBySize = new Map<string, number>();
+    for (const v of form.variants) {
+      if (
+        v.isActive &&
+        v.color.toLowerCase() === previewSetColor.toLowerCase()
+      ) {
+        rateBySize.set(v.size.toUpperCase(), rupeesToPaise(v.wholesalePrice));
+      }
+    }
+    return calculateSizeSetPricingPaise({
+      items: includedSetItems.map((it) => ({
+        wholesaleRatePaise: rateBySize.get(it.size) ?? 0,
+        qty: it.qty,
+      })),
+      discountType: form.setDiscountType,
+      discountPaise:
+        form.setDiscountType === "FIXED"
+          ? rupeesToPaise(validSetDiscountNum)
+          : 0,
+      discountPercentBps:
+        form.setDiscountType === "PERCENT"
+          ? Math.min(10000, Math.round(validSetDiscountNum * 100))
+          : 0,
+    });
+  }, [
+    form.variants,
+    previewSetColor,
+    includedSetItems,
+    form.setDiscountType,
+    validSetDiscountNum,
+  ]);
+
+  function toggleProductSetColor(targetColor: string) {
+    setForm((prev) => {
+      const exists = prev.setColors.some(
+        (c) => c.toLowerCase() === targetColor.toLowerCase()
+      );
+      if (exists && prev.setColors.length <= 1) return prev;
+      const next = exists
+        ? prev.setColors.filter(
+            (c) => c.toLowerCase() !== targetColor.toLowerCase()
+          )
+        : [...prev.setColors, targetColor];
+      return {
+        ...prev,
+        setColors: next,
+        setColorsSynced: false,
+      };
+    });
+  }
+
+  function applyQuickSetRatio(mode: "ONE_EACH" | "MIDDLE_HEAVY" | "ZERO_ALL") {
+    const next: Record<string, number> = {};
+    for (const sz of activeProductSetSizes) {
+      if (mode === "ZERO_ALL") next[sz] = 0;
+      else if (mode === "ONE_EACH") next[sz] = 1;
+      else next[sz] = sz === "M" || sz === "L" ? 2 : 1;
+    }
+    setForm((prev) => ({ ...prev, setQtyBySize: next }));
+  }
+
+  function setProductSetSizeQty(size: string, nextQty: number) {
+    const clean = Math.max(0, Math.min(100, Math.trunc(nextQty) || 0));
+    setForm((prev) => ({
+      ...prev,
+      setQtyBySize: { ...prev.setQtyBySize, [size]: clean },
+    }));
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!form.styleCode.trim() || !form.name.trim()) {
@@ -716,32 +886,98 @@ export function ProductFormDialog({
         })),
       };
 
-      // Only create starter SizeSets on brand-new product if checkbox is selected;
-      // NEVER clobber existing DB SizeSets on edit (omit sizeSets so edits preserve them).
-      if (!isEditing && form.createStarterSetOnCreate) {
-        const defaultSetSizeNames = defaultSizes.slice(0, 6);
-        payload.sizeSets = form.colors.map((color) => {
-          const colorRows = form.variants.filter(
-            (v) => v.color === color && v.isActive
-          );
-          const matchedRows = colorRows.filter((v) =>
-            defaultSetSizeNames.includes(v.size)
-          );
-          const pickRows = matchedRows.length > 0 ? matchedRows : colorRows;
-          return {
-            name: `Standard ${pickRows.length}-Pc (${color})`,
-            code: suggestShortVariantSku(form.styleCode, color, "SET"),
+      // Validate inline Size Set configuration if enabled
+      if (form.createSetEnabled) {
+        if (!form.setName.trim()) {
+          toast({
+            title: "Size Set name is required",
+            variant: "error",
+          });
+          return;
+        }
+        if (effectiveSetColors.length === 0) {
+          toast({
+            title: "Select at least one colour for the Size Set",
+            variant: "error",
+          });
+          return;
+        }
+        if (includedSetItems.length === 0 || totalShirtsPerSet < 1) {
+          toast({
+            title: "Include at least one size (qty ≥ 1) in the Size Set",
+            variant: "error",
+          });
+          return;
+        }
+        for (const col of effectiveSetColors) {
+          for (const item of includedSetItems) {
+            const match = form.variants.find(
+              (v) =>
+                v.color.toLowerCase() === col.toLowerCase() &&
+                v.size.toUpperCase() === item.size.toUpperCase() &&
+                v.isActive
+            );
+            if (!match) {
+              toast({
+                title: `Size ${item.size} missing for ${col}`,
+                description: `Deselect ${col} from the Size Set or set ${item.size} quantity to 0.`,
+                variant: "error",
+              });
+              return;
+            }
+          }
+        }
+        if (
+          form.setDiscountType === "PERCENT" &&
+          validSetDiscountNum > 100
+        ) {
+          toast({
+            title: "Invalid set discount",
+            description: "Percentage discount cannot exceed 100%.",
+            variant: "error",
+          });
+          return;
+        }
+        if (
+          form.setDiscountType === "FIXED" &&
+          rupeesToPaise(validSetDiscountNum) >
+            previewSetPricing.calculatedSetPricePaise
+        ) {
+          toast({
+            title: "Invalid set discount",
+            description: "Flat set discount cannot exceed calculated set price.",
+            variant: "error",
+          });
+          return;
+        }
+      }
+
+      // Create configured SizeSets atomically on brand-new product;
+      // on edit, omit sizeSets from PATCH so existing DB SizeSets are preserved,
+      // then create any new SizeSet(s) cleanly via /api/size-sets.
+      const setNameClean = form.setName.trim();
+      const setToken =
+        setNameClean
+          .toUpperCase()
+          .replace(/[^A-Z0-9]+/g, "")
+          .slice(0, 5) || "SET";
+
+      if (!isEditing && form.createSetEnabled) {
+        payload.sizeSets = effectiveSetColors.map((color) => ({
+          name: setNameClean,
+          code: suggestShortVariantSku(
+            form.styleCode.trim().toUpperCase() || "STYLE",
             color,
-            items: pickRows.map((r) => ({
-              size: r.size,
-              qty: 1,
-            })),
-            discountType: "NONE",
-            discountValue: 0,
-            isDefault: true,
-            isActive: true,
-          };
-        });
+            setToken
+          ).slice(0, 40),
+          color,
+          items: includedSetItems,
+          discountType: form.setDiscountType,
+          discountValue:
+            form.setDiscountType === "NONE" ? 0 : validSetDiscountNum,
+          isDefault: form.setIsDefault,
+          isActive: true,
+        }));
       }
 
       const url = editingProduct
@@ -764,11 +1000,73 @@ export function ProductFormDialog({
         return;
       }
 
-      onSaved(data.product, isEditing);
+      let finalProduct: HydratedProductDTO = data.product;
+      let createdSetsCount = !isEditing && form.createSetEnabled ? effectiveSetColors.length : 0;
+
+      if (isEditing && form.createSetEnabled && editingProduct) {
+        const styleBase =
+          form.styleCode
+            .trim()
+            .toUpperCase()
+            .replace(/[^A-Z0-9-]+/g, "") || "STYLE";
+        const singleColorCode = suggestShortVariantSku(
+          styleBase,
+          effectiveSetColors[0],
+          setToken
+        ).slice(0, 40);
+        const batchBaseCode = `${styleBase}-${setToken}`.slice(0, 34);
+
+        const setRes = await fetch("/api/size-sets", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            productStyleId: editingProduct._id,
+            ...(effectiveSetColors.length === 1
+              ? { color: effectiveSetColors[0], code: singleColorCode }
+              : { colors: effectiveSetColors, code: batchBaseCode }),
+            name: setNameClean,
+            items: includedSetItems,
+            discountType: form.setDiscountType,
+            discountValue:
+              form.setDiscountType === "NONE" ? 0 : validSetDiscountNum,
+            isDefault: form.setIsDefault,
+            isActive: true,
+          }),
+        });
+        const setData = await setRes.json();
+        if (!setRes.ok) {
+          onSaved(finalProduct, true);
+          toast({
+            title: "Product saved, but Size Set could not be created",
+            description:
+              setData.error || "Please adjust the set name or colours.",
+            variant: "error",
+          });
+          return;
+        }
+        createdSetsCount = Array.isArray(setData.sizeSets)
+          ? setData.sizeSets.length
+          : 1;
+
+        const refreshRes = await fetch(`/api/products/${editingProduct._id}`, {
+          cache: "no-store",
+        });
+        if (refreshRes.ok) {
+          const refreshData = await refreshRes.json();
+          if (refreshData.product) {
+            finalProduct = refreshData.product;
+          }
+        }
+      }
+
+      onSaved(finalProduct, isEditing);
       onOpenChange(false);
       toast({
         title: isEditing ? "Product updated" : "Product created",
-        description: `${data.product.styleCode} saved (${data.product.variants.length} SKUs).`,
+        description:
+          createdSetsCount > 0
+            ? `${finalProduct.styleCode} saved (${finalProduct.variants.length} SKUs) + ${createdSetsCount} Size Set(s) created.`
+            : `${finalProduct.styleCode} saved (${finalProduct.variants.length} SKUs).`,
         variant: "success",
       });
     } finally {
@@ -1605,24 +1903,303 @@ export function ProductFormDialog({
             </div>
           </div>
 
-          {!isEditing && (
-            <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] px-3.5 py-3 text-xs text-[#243447]">
+          {/* 4. Create / Configure Size Set right inside Product Modal */}
+          <div className="space-y-3 rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] p-3.5">
+            {isEditing && editingProduct && editingProduct.sizeSets.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 border-b border-[#E4ECF2] pb-2.5 text-xs">
+                <span className="font-semibold text-[#243447]">
+                  Existing Size Sets ({editingProduct.sizeSets.length}):
+                </span>
+                {editingProduct.sizeSets.map((ss) => (
+                  <Badge
+                    key={ss._id}
+                    variant="secondary"
+                    className="bg-white text-[11px]"
+                  >
+                    {ss.color} • {ss.name} (
+                    {ss.items.map((i) => `${i.size}${i.qty}`).join(" ")})
+                  </Badge>
+                ))}
+              </div>
+            )}
+
+            <label className="flex cursor-pointer items-start gap-2.5 text-xs text-[#243447]">
               <input
                 type="checkbox"
-                checked={form.createStarterSetOnCreate}
+                checked={form.createSetEnabled}
                 onChange={(e) =>
                   setForm((prev) => ({
                     ...prev,
-                    createStarterSetOnCreate: e.target.checked,
+                    createSetEnabled: e.target.checked,
+                    setColors:
+                      e.target.checked && prev.setColors.length === 0
+                        ? [...prev.colors]
+                        : prev.setColors,
                   }))
                 }
-                className="h-4 w-4 accent-[#2787C9]"
+                className="mt-0.5 h-4 w-4 accent-[#2787C9]"
               />
-              <span>
-                Also auto-create a default 1-pc-per-size Size Set for each colour (custom assortments & discounts can be edited anytime under <strong>Size Sets</strong>).
-              </span>
+              <div>
+                <span className="font-semibold text-[#243447]">
+                  {isEditing
+                    ? "Create / Add New Size Set(s) for this product"
+                    : "Create Size Set(s) right here for this product"}
+                </span>
+                <p className="text-[11px] text-[#718096]">
+                  Choose colours, size quantities, set name, and optional set discount directly inside this form.
+                </p>
+              </div>
             </label>
-          )}
+
+            {form.createSetEnabled && (
+              <div className="space-y-3 rounded-xl border border-[#69B6E6]/45 bg-white p-3.5">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+                  <div className="space-y-1 sm:col-span-5">
+                    <Label htmlFor="pf-set-name" className="text-xs">
+                      Set Name *
+                    </Label>
+                    <Input
+                      id="pf-set-name"
+                      placeholder="e.g. Standard Set"
+                      value={form.setName}
+                      onChange={(e) =>
+                        setForm((prev) => ({ ...prev, setName: e.target.value }))
+                      }
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1 sm:col-span-4">
+                    <Label className="text-xs">Set Discount</Label>
+                    <NativeSelect
+                      value={form.setDiscountType}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          setDiscountType: e.target.value as SizeSetDiscountType,
+                          setDiscountValue:
+                            e.target.value === "NONE" ? "0" : prev.setDiscountValue,
+                        }))
+                      }
+                      className="h-9 text-xs"
+                    >
+                      <option value="NONE">No Set Discount</option>
+                      <option value="FIXED">Flat ₹ off set</option>
+                      <option value="PERCENT">Percent % off set</option>
+                    </NativeSelect>
+                  </div>
+                  <div className="space-y-1 sm:col-span-3">
+                    <Label className="text-xs">
+                      {form.setDiscountType === "PERCENT"
+                        ? "Discount (%)"
+                        : "Discount (₹)"}
+                    </Label>
+                    <Input
+                      type="number"
+                      min={0}
+                      max={form.setDiscountType === "PERCENT" ? 100 : undefined}
+                      step={form.setDiscountType === "PERCENT" ? "0.5" : "1"}
+                      disabled={form.setDiscountType === "NONE"}
+                      value={
+                        form.setDiscountType === "NONE"
+                          ? "0"
+                          : form.setDiscountValue
+                      }
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          setDiscountValue: e.target.value,
+                        }))
+                      }
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                </div>
+
+                {/* Multi-select colours for the set */}
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Label className="text-xs">
+                      Apply Set to Colours * ({effectiveSetColors.length} of{" "}
+                      {form.colors.length} selected)
+                    </Label>
+                    {form.colors.length > 1 &&
+                      effectiveSetColors.length < form.colors.length && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setForm((prev) => ({
+                              ...prev,
+                              setColors: [...prev.colors],
+                              setColorsSynced: true,
+                            }))
+                          }
+                          className="cursor-pointer rounded-md border border-[#BFE0F5] bg-[#EAF5FC] px-2 py-0.5 text-[11px] font-semibold text-[#1B679D] hover:bg-[#D7ECFA]"
+                        >
+                          Select All ({form.colors.length})
+                        </button>
+                      )}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {form.colors.map((c) => {
+                      const isSelected = effectiveSetColors.some(
+                        (sc) => sc.toLowerCase() === c.toLowerCase()
+                      );
+                      return (
+                        <button
+                          key={c}
+                          type="button"
+                          onClick={() => toggleProductSetColor(c)}
+                          className={`inline-flex min-h-8 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-semibold transition ${
+                            isSelected
+                              ? "border-[#2787C9] bg-[#EAF5FC] text-[#1B679D]"
+                              : "border-[#E4ECF2] bg-white text-[#243447] hover:bg-[#F7FAFC]"
+                          }`}
+                        >
+                          <span
+                            className={`inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border ${
+                              isSelected
+                                ? "border-[#2787C9] bg-[#2787C9] text-white"
+                                : "border-[#CBD8E3] bg-white text-transparent"
+                            }`}
+                          >
+                            <Check className="h-2.5 w-2.5" />
+                          </span>
+                          {c}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Size Quantities inside set */}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Label className="text-xs">
+                      Set Size Ratio (0 = exclude size)
+                    </Label>
+                    <div className="flex flex-wrap gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2 text-[11px]"
+                        onClick={() => applyQuickSetRatio("ONE_EACH")}
+                      >
+                        1 Pc Each
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2 text-[11px]"
+                        onClick={() => applyQuickSetRatio("MIDDLE_HEAVY")}
+                      >
+                        1-2-2-1 Ratio
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 px-2 text-[11px]"
+                        onClick={() => applyQuickSetRatio("ZERO_ALL")}
+                      >
+                        Reset 0
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-6">
+                    {activeProductSetSizes.map((sz) => {
+                      const qty = Math.max(
+                        0,
+                        Math.trunc(form.setQtyBySize[sz] ?? 0)
+                      );
+                      return (
+                        <div
+                          key={sz}
+                          className={`rounded-lg border p-2 text-center text-xs ${
+                            qty > 0
+                              ? "border-[#69B6E6] bg-[#EAF5FC]/45"
+                              : "border-[#E4ECF2] bg-[#F7FAFC] opacity-75"
+                          }`}
+                        >
+                          <p className="font-mono font-bold text-[#1B679D]">
+                            {sz}
+                          </p>
+                          <div className="mt-1.5 flex items-center justify-center gap-1">
+                            <button
+                              type="button"
+                              aria-label={`Decrease set qty for ${sz}`}
+                              onClick={() => setProductSetSizeQty(sz, qty - 1)}
+                              className="inline-flex h-7 w-7 items-center justify-center rounded border border-[#E4ECF2] bg-white text-[#243447] hover:bg-[#F7FAFC]"
+                            >
+                              <Minus className="h-3 w-3" />
+                            </button>
+                            <Input
+                              type="number"
+                              min={0}
+                              max={100}
+                              aria-label={`Set qty for ${sz}`}
+                              value={qty}
+                              onChange={(e) =>
+                                setProductSetSizeQty(
+                                  sz,
+                                  parseInt(e.target.value || "0", 10) || 0
+                                )
+                              }
+                              className="h-7 w-11 px-1 text-center text-xs font-semibold tabular-nums"
+                            />
+                            <button
+                              type="button"
+                              aria-label={`Increase set qty for ${sz}`}
+                              onClick={() => setProductSetSizeQty(sz, qty + 1)}
+                              className="inline-flex h-7 w-7 items-center justify-center rounded border border-[#E4ECF2] bg-white text-[#243447] hover:bg-[#F7FAFC]"
+                            >
+                              <Plus className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Live Set Preview & Default flag */}
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#BFE0F5] bg-[#EAF5FC]/55 px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2 text-[#1B679D]">
+                    <Layers className="h-3.5 w-3.5 shrink-0" />
+                    <span className="font-semibold">
+                      {totalShirtsPerSet} shirt
+                      {totalShirtsPerSet === 1 ? "" : "s"}/set
+                    </span>
+                    <span>•</span>
+                    <span className="font-bold tabular-nums">
+                      {formatPaiseINR(previewSetPricing.finalSetPricePaise)}
+                    </span>
+                    <span className="text-[11px] text-[#556477]">
+                      ({previewSetColor} rates • {effectiveSetColors.length}{" "}
+                      colour{effectiveSetColors.length === 1 ? "" : "s"})
+                    </span>
+                  </div>
+
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[#243447]">
+                    <input
+                      type="checkbox"
+                      checked={form.setIsDefault}
+                      onChange={(e) =>
+                        setForm((prev) => ({
+                          ...prev,
+                          setIsDefault: e.target.checked,
+                        }))
+                      }
+                      className="h-3.5 w-3.5 accent-[#2787C9]"
+                    />
+                    Default Set
+                  </label>
+                </div>
+              </div>
+            )}
+          </div>
 
           <DialogFooter>
             <Button

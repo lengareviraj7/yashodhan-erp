@@ -5,6 +5,7 @@ import Link from "next/link";
 import {
   AlertTriangle,
   Building2,
+  Check,
   CheckCircle2,
   CreditCard,
   FilePlus2,
@@ -21,6 +22,7 @@ import {
   ShoppingCart,
   Trash2,
   UserPlus,
+  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -178,7 +180,19 @@ export function BillingClient({
   const [selectedColor, setSelectedColor] = useState<string>(
     bootstrap.catalogProducts[0]?.colors[0]?.color ?? ""
   );
-  const [saleMode, setSaleMode] = useState<"SET" | "LOOSE">("SET");
+  const [selectedSetColors, setSelectedSetColors] = useState<string[]>(() =>
+    bootstrap.catalogProducts[0]?.colors[0]?.color
+      ? [bootstrap.catalogProducts[0].colors[0].color]
+      : []
+  );
+  const [setCountsByColor, setSetCountsByColor] = useState<
+    Record<string, string>
+  >({});
+  const [saleMode, setSaleMode] = useState<"SET" | "LOOSE">(() => {
+    const firstProd = bootstrap.catalogProducts[0];
+    if (!firstProd) return "SET";
+    return firstProd.colors.some((c) => c.sizeSets.length > 0) ? "SET" : "LOOSE";
+  });
 
   // Type 1: Size Set builder state
   const [selectedSizeSetId, setSelectedSizeSetId] = useState<string>(
@@ -285,14 +299,61 @@ export function BillingClient({
     );
   }, [activeProduct, selectedColor]);
 
-  const activeSizeSet = useMemo(() => {
-    if (!activeColorOption) return null;
-    return (
-      activeColorOption.sizeSets.find((s) => s._id === selectedSizeSetId) ??
-      activeColorOption.sizeSets[0] ??
-      null
+  const activeSetColorOptions = useMemo(() => {
+    if (!activeProduct) return [];
+    const selectedLookup = new Set(
+      selectedSetColors.map((c) => c.toLowerCase())
     );
-  }, [activeColorOption, selectedSizeSetId]);
+    const matched = activeProduct.colors.filter((c) =>
+      selectedLookup.has(c.color.toLowerCase())
+    );
+    if (matched.length > 0) return matched;
+    return activeColorOption ? [activeColorOption] : [];
+  }, [activeProduct, selectedSetColors, activeColorOption]);
+
+  const availableSetTemplates = useMemo(() => {
+    const byName = new Map<
+      string,
+      (typeof activeSetColorOptions)[number]["sizeSets"][number]
+    >();
+    const orderedColors = activeColorOption
+      ? [
+          activeColorOption,
+          ...activeSetColorOptions.filter(
+            (c) => c.color !== activeColorOption.color
+          ),
+        ]
+      : activeSetColorOptions;
+    for (const cOpt of orderedColors) {
+      for (const s of cOpt.sizeSets) {
+        const key = s.setName.trim().toLowerCase();
+        if (!byName.has(key)) {
+          byName.set(key, s);
+        }
+      }
+    }
+    return Array.from(byName.values());
+  }, [activeColorOption, activeSetColorOptions]);
+
+  const activeSizeSet = useMemo(() => {
+    if (availableSetTemplates.length === 0) return null;
+    const direct = availableSetTemplates.find(
+      (s) => s._id === selectedSizeSetId
+    );
+    if (direct) return direct;
+    // Match by setName if selectedSizeSetId belongs to another colour
+    for (const cOpt of activeProduct?.colors ?? []) {
+      const byId = cOpt.sizeSets.find((s) => s._id === selectedSizeSetId);
+      if (byId) {
+        const byName = availableSetTemplates.find(
+          (t) =>
+            t.setName.trim().toLowerCase() === byId.setName.trim().toLowerCase()
+        );
+        if (byName) return byName;
+      }
+    }
+    return availableSetTemplates[0] ?? null;
+  }, [availableSetTemplates, activeProduct, selectedSizeSetId]);
 
   // Queued quantities currently in cart by variantId (so stock limits always combine Set + Loose demand!)
   const queuedQtyByVariantId = useMemo(() => {
@@ -376,10 +437,15 @@ export function BillingClient({
               c.variants.some((v) => v.sku.toLowerCase().includes(q))
           )
         : undefined;
-      const targetColor = matchedColor ?? prod.colors[0];
+      const targetColor =
+        matchedColor ??
+        prod.colors.find((c) => c.sizeSets.length > 0) ??
+        prod.colors[0];
       setSelectedColor(targetColor.color);
+      setSelectedSetColors([targetColor.color]);
+      setSetCountsByColor({});
       setSelectedSizeSetId(targetColor.sizeSets[0]?._id ?? "");
-      if (targetColor.sizeSets.length === 0) {
+      if (!prod.colors.some((c) => c.sizeSets.length > 0)) {
         setSaleMode("LOOSE");
       }
       setLooseQtyInputs({});
@@ -387,13 +453,82 @@ export function BillingClient({
   }
 
   function handleSelectColor(colorName: string) {
-    setSelectedColor(colorName);
     const colorObj = activeProduct?.colors.find((c) => c.color === colorName);
-    setSelectedSizeSetId(colorObj?.sizeSets[0]?._id ?? "");
-    if (colorObj && colorObj.sizeSets.length === 0) {
-      setSaleMode("LOOSE");
+    if (saleMode === "LOOSE") {
+      setSelectedColor(colorName);
+      setSelectedSetColors([colorName]);
+      setSelectedSizeSetId(colorObj?.sizeSets[0]?._id ?? "");
+      setLooseQtyInputs({});
+      return;
     }
-    setLooseQtyInputs({});
+
+    // In Complete Size Set mode, allow toggling multiple colours
+    if (colorObj && colorObj.sizeSets.length === 0) {
+      setSelectedColor(colorName);
+      setLooseQtyInputs({});
+      toast({
+        title: `No Size Set on ${colorName}`,
+        description: `Create a Size Set for ${colorName} or switch to Type 2: Loose Size Sale.`,
+        variant: "info",
+      });
+      return;
+    }
+
+    const exists = selectedSetColors.some(
+      (c) => c.toLowerCase() === colorName.toLowerCase()
+    );
+    if (exists) {
+      if (selectedSetColors.length === 1) {
+        return;
+      }
+      const next = selectedSetColors.filter(
+        (c) => c.toLowerCase() !== colorName.toLowerCase()
+      );
+      setSelectedSetColors(next);
+      if (selectedColor.toLowerCase() === colorName.toLowerCase()) {
+        const nextPrimary = activeProduct?.colors.find(
+          (c) => c.color.toLowerCase() === next[0]?.toLowerCase()
+        );
+        if (nextPrimary) {
+          setSelectedColor(nextPrimary.color);
+          setSelectedSizeSetId(nextPrimary.sizeSets[0]?._id ?? "");
+        }
+      }
+    } else {
+      const next = [...selectedSetColors, colorName];
+      setSelectedSetColors(next);
+      setSelectedColor(colorName);
+      if (!activeSizeSet && colorObj?.sizeSets[0]) {
+        setSelectedSizeSetId(colorObj.sizeSets[0]._id);
+      }
+    }
+  }
+
+  function handleSelectAllSetColors() {
+    if (!activeProduct) return;
+    const withSets = activeProduct.colors
+      .filter((c) => c.sizeSets.length > 0)
+      .map((c) => c.color);
+    if (withSets.length === 0) return;
+    setSelectedSetColors(withSets);
+    setSelectedColor(withSets[0]);
+    const firstOpt = activeProduct.colors.find((c) => c.color === withSets[0]);
+    if (!activeSizeSet && firstOpt?.sizeSets[0]) {
+      setSelectedSizeSetId(firstOpt.sizeSets[0]._id);
+    }
+  }
+
+  function handleResetSingleSetColor() {
+    if (!activeProduct) return;
+    const primary =
+      activeSetColorOptions.find((c) => c.sizeSets.length > 0)?.color ??
+      activeColorOption?.color ??
+      activeProduct.colors[0]?.color ??
+      "";
+    if (!primary) return;
+    setSelectedSetColors([primary]);
+    setSelectedColor(primary);
+    setSetCountsByColor({});
   }
 
   function handleProductSearchChange(val: string) {
@@ -407,6 +542,8 @@ export function BillingClient({
         if (skuMatch) {
           setSelectedProductId(p._id);
           setSelectedColor(c.color);
+          setSelectedSetColors([c.color]);
+          setSetCountsByColor({});
           setSelectedSizeSetId(c.sizeSets[0]?._id ?? "");
           return;
         }
@@ -414,22 +551,98 @@ export function BillingClient({
     }
   }
 
-  // Remaining available stock for the active size set (accounting for cart!)
-  const activeSetRemainingSets = useMemo(() => {
-    if (!activeSizeSet) return 0;
-    let minSets = Number.POSITIVE_INFINITY;
-    for (const item of activeSizeSet.items) {
-      const remainingPieces = Math.max(
-        0,
-        item.currentStock - (queuedQtyByVariantId[item.productVariantId] ?? 0)
-      );
-      const possible = Math.floor(remainingPieces / Math.max(1, item.qty));
-      if (possible < minSets) minSets = possible;
-    }
-    return Number.isFinite(minSets) ? minSets : 0;
-  }, [activeSizeSet, queuedQtyByVariantId]);
-
   const parsedSetCount = Math.max(0, Math.trunc(Number(setCountInput || 0)));
+
+  // Per-selected-colour resolved size set & remaining availability (accounting for cart!)
+  const selectedSetRows = useMemo(() => {
+    if (!activeSizeSet) return [];
+    const targetName = activeSizeSet.setName.trim().toLowerCase();
+    return activeSetColorOptions.map((colorOpt) => {
+      const matchedSet =
+        colorOpt.sizeSets.find(
+          (s) => s.setName.trim().toLowerCase() === targetName
+        ) ?? null;
+
+      let remainingSets = 0;
+      if (matchedSet) {
+        let minSets = Number.POSITIVE_INFINITY;
+        for (const item of matchedSet.items) {
+          const remainingPieces = Math.max(
+            0,
+            item.currentStock -
+              (queuedQtyByVariantId[item.productVariantId] ?? 0)
+          );
+          const possible = Math.floor(
+            remainingPieces / Math.max(1, item.qty)
+          );
+          if (possible < minSets) minSets = possible;
+        }
+        remainingSets = Number.isFinite(minSets) ? minSets : 0;
+      }
+
+      const rawCount = setCountsByColor[colorOpt.color] ?? setCountInput;
+      const requestedSets = Math.max(0, Math.trunc(Number(rawCount || 0)));
+      const lineGrossPaise = matchedSet
+        ? matchedSet.finalSetPricePaise * requestedSets
+        : 0;
+
+      return {
+        colorOpt,
+        matchedSet,
+        remainingSets,
+        rawCount,
+        requestedSets,
+        lineGrossPaise,
+        isValid:
+          Boolean(matchedSet) &&
+          requestedSets >= 1 &&
+          requestedSets <= remainingSets,
+      };
+    });
+  }, [
+    activeSizeSet,
+    activeSetColorOptions,
+    queuedQtyByVariantId,
+    setCountsByColor,
+    setCountInput,
+  ]);
+
+  const activeSetRemainingSets = useMemo(() => {
+    if (selectedSetRows.length === 0) return 0;
+    const first = selectedSetRows[0];
+    return first?.remainingSets ?? 0;
+  }, [selectedSetRows]);
+
+  const multiSetSummary = useMemo(() => {
+    let totalSets = 0;
+    let totalPieces = 0;
+    let totalGrossPaise = 0;
+    let validColors = 0;
+    let hasInvalid = false;
+
+    for (const row of selectedSetRows) {
+      if (!row.matchedSet) {
+        hasInvalid = true;
+        continue;
+      }
+      if (row.requestedSets < 1 || row.requestedSets > row.remainingSets) {
+        hasInvalid = true;
+      } else {
+        validColors += 1;
+      }
+      totalSets += row.requestedSets;
+      totalPieces += row.requestedSets * row.matchedSet.totalShirtsPerSet;
+      totalGrossPaise += row.lineGrossPaise;
+    }
+
+    return {
+      totalSets,
+      totalPieces,
+      totalGrossPaise,
+      validColors,
+      hasInvalid,
+    };
+  }, [selectedSetRows]);
   const effectiveSetGst = bootstrap.shopSettings.gstEnabled
     ? setGstOverride !== ""
       ? Number(setGstOverride)
@@ -475,27 +688,59 @@ export function BillingClient({
   }
 
   function handleAddSizeSet() {
-    if (!activeProduct || !activeColorOption || !activeSizeSet) return;
-    if (parsedSetCount < 1) {
-      toast({
-        title: "Enter set quantity",
-        description: "Number of sets must be at least 1.",
-        variant: "error",
+    if (!activeProduct || !activeSizeSet || selectedSetRows.length === 0) return;
+
+    const validRows: Array<{
+      color: string;
+      sizeSet: NonNullable<(typeof selectedSetRows)[number]["matchedSet"]>;
+      setCount: number;
+      lineGrossPaise: number;
+    }> = [];
+
+    for (const row of selectedSetRows) {
+      if (!row.matchedSet) {
+        toast({
+          title: `Size set unavailable for ${row.colorOpt.color}`,
+          description: `"${activeSizeSet.setName}" does not match all active sizes in ${row.colorOpt.color}. Deselect ${row.colorOpt.color} or switch to Loose Size Sale.`,
+          variant: "error",
+        });
+        return;
+      }
+      if (row.requestedSets < 1) {
+        toast({
+          title: `Enter set quantity for ${row.colorOpt.color}`,
+          description: "Number of sets must be at least 1.",
+          variant: "error",
+        });
+        return;
+      }
+      if (row.requestedSets > row.remainingSets) {
+        toast({
+          title: `Insufficient stock for ${row.colorOpt.color}`,
+          description: `Only ${row.remainingSets} complete set(s) available for ${row.colorOpt.color} after accounting for items already on this bill.`,
+          variant: "error",
+        });
+        return;
+      }
+      validRows.push({
+        color: row.colorOpt.color,
+        sizeSet: row.matchedSet,
+        setCount: row.requestedSets,
+        lineGrossPaise: row.lineGrossPaise,
       });
-      return;
-    }
-    if (parsedSetCount > activeSetRemainingSets) {
-      toast({
-        title: "Insufficient stock for sets",
-        description: `Only ${activeSetRemainingSets} complete set(s) available after accounting for items already on this bill.`,
-        variant: "error",
-      });
-      return;
     }
 
+    if (validRows.length === 0) return;
+
+    const totalPickedGross = validRows.reduce(
+      (sum, r) => sum + r.lineGrossPaise,
+      0
+    );
     const discVal = Math.max(0, Number(setDiscountValue || 0));
-    const lineGross = activeSizeSet.finalSetPricePaise * parsedSetCount;
-    if (setDiscountType === "FIXED" && rupeesToPaise(discVal) > lineGross) {
+    if (
+      setDiscountType === "FIXED" &&
+      rupeesToPaise(discVal) > totalPickedGross
+    ) {
       toast({
         title: "Invalid discount",
         description: "Set discount cannot exceed line gross value.",
@@ -512,41 +757,77 @@ export function BillingClient({
       return;
     }
 
-    const newLine: DraftSetLine = {
-      uid: `set-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      sizeSetId: activeSizeSet._id,
-      setCode: activeSizeSet.setCode,
-      setName: activeSizeSet.setName,
-      productStyleId: activeProduct._id,
-      styleCode: activeProduct.styleCode,
-      productName: activeProduct.name,
-      color: activeColorOption.color,
-      setCount: parsedSetCount,
-      setRatePaise: activeSizeSet.finalSetPricePaise,
-      gstRate: effectiveSetGst,
-      discountType: setDiscountType,
-      discountValue: setDiscountType === "NONE" ? 0 : discVal,
-      variantBreakdown: activeSizeSet.items.map((it) => ({
-        productVariantId: it.productVariantId,
-        sku: it.sku,
-        size: it.size,
-        qtyPerSet: it.qty,
-        ratePerPiecePaise: it.ratePerPiecePaise,
-        costPerPiecePaise: 0,
-      })),
-    };
+    const fixedTotalPaise =
+      setDiscountType === "FIXED" ? rupeesToPaise(discVal) : 0;
+    let remainingFixedPaise = fixedTotalPaise;
 
-    const nextSetCart = [...setCart, newLine];
+    const newLines: DraftSetLine[] = validRows.map((entry, idx) => {
+      let lineDiscType: BillingDiscountType = setDiscountType;
+      let lineDiscVal = setDiscountType === "PERCENT" ? discVal : 0;
+
+      if (setDiscountType === "FIXED" && totalPickedGross > 0) {
+        const sharePaise =
+          idx === validRows.length - 1
+            ? Math.min(entry.lineGrossPaise, remainingFixedPaise)
+            : Math.min(
+                entry.lineGrossPaise,
+                Math.floor(
+                  (fixedTotalPaise * entry.lineGrossPaise) / totalPickedGross
+                )
+              );
+        remainingFixedPaise -= sharePaise;
+        lineDiscVal = paiseToRupees(sharePaise);
+        if (sharePaise === 0) lineDiscType = "NONE";
+      }
+
+      return {
+        uid: `set-${entry.color}-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        sizeSetId: entry.sizeSet._id,
+        setCode: entry.sizeSet.setCode,
+        setName: entry.sizeSet.setName,
+        productStyleId: activeProduct._id,
+        styleCode: activeProduct.styleCode,
+        productName: activeProduct.name,
+        color: entry.color,
+        setCount: entry.setCount,
+        setRatePaise: entry.sizeSet.finalSetPricePaise,
+        gstRate: effectiveSetGst,
+        discountType: lineDiscType,
+        discountValue: lineDiscType === "NONE" ? 0 : lineDiscVal,
+        variantBreakdown: entry.sizeSet.items.map((it) => ({
+          productVariantId: it.productVariantId,
+          sku: it.sku,
+          size: it.size,
+          qtyPerSet: it.qty,
+          ratePerPiecePaise: it.ratePerPiecePaise,
+          costPerPiecePaise: 0,
+        })),
+      };
+    });
+
+    const nextSetCart = [...setCart, ...newLines];
     setSetCart(nextSetCart);
     setSetCountInput("1");
+    setSetCountsByColor({});
     setSetDiscountType("NONE");
     setSetDiscountValue("0");
     syncPaymentAmountIfNeeded(nextSetCart, looseCart);
-    toast({
-      title: "Size set added",
-      description: `${activeProduct.name} (${activeColorOption.color}) × ${parsedSetCount} ${activeSizeSet.setName}`,
-      variant: "success",
-    });
+
+    if (newLines.length === 1) {
+      const only = newLines[0];
+      toast({
+        title: "Size set added",
+        description: `${activeProduct.name} (${only.color}) × ${only.setCount} ${only.setName}`,
+        variant: "success",
+      });
+    } else {
+      const totalSetsAdded = newLines.reduce((s, l) => s + l.setCount, 0);
+      toast({
+        title: `${newLines.length} colour sets added`,
+        description: `${activeProduct.name} (${newLines.map((l) => l.color).join(", ")}) — ${totalSetsAdded} set(s)`,
+        variant: "success",
+      });
+    }
   }
 
   function handleAddLooseSizes() {
@@ -766,6 +1047,7 @@ export function BillingClient({
           isInterState,
           sizeSetLines: setCart.map((s) => ({
             sizeSetId: s.sizeSetId,
+            color: s.color,
             setCount: s.setCount,
             gstRate: bootstrap.shopSettings.gstEnabled ? s.gstRate : 0,
             discountType: s.discountType,
@@ -1222,20 +1504,72 @@ export function BillingClient({
                       {/* Colour Pills */}
                       <div className="space-y-1.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-[#243447]">
-                            Available Colours for {activeProduct.name}
-                          </span>
-                          <span className="text-[11px] text-[#718096]">
-                            HSN {activeProduct.hsnCode} •{" "}
-                            {bootstrap.shopSettings.gstEnabled
-                              ? `Default GST ${activeProduct.gstRate}%`
-                              : "GST Disabled"}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-semibold text-[#243447]">
+                              Available Colours for {activeProduct.name}
+                            </span>
+                            {saleMode === "SET" &&
+                              activeProduct.colors.filter(
+                                (c) => c.sizeSets.length > 0
+                              ).length > 1 && (
+                                <span className="text-[11px] font-medium text-[#1B679D]">
+                                  (Select multiple colours)
+                                </span>
+                              )}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {saleMode === "SET" &&
+                              activeProduct.colors.filter(
+                                (c) => c.sizeSets.length > 0
+                              ).length > 1 && (
+                                <>
+                                  {selectedSetColors.length <
+                                    activeProduct.colors.filter(
+                                      (c) => c.sizeSets.length > 0
+                                    ).length && (
+                                    <button
+                                      type="button"
+                                      onClick={handleSelectAllSetColors}
+                                      className="cursor-pointer rounded-md border border-[#BFE0F5] bg-[#EAF5FC] px-2 py-0.5 text-[11px] font-semibold text-[#1B679D] hover:bg-[#D7ECFA]"
+                                    >
+                                      Select All (
+                                      {
+                                        activeProduct.colors.filter(
+                                          (c) => c.sizeSets.length > 0
+                                        ).length
+                                      }
+                                      )
+                                    </button>
+                                  )}
+                                  {selectedSetColors.length > 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={handleResetSingleSetColor}
+                                      className="cursor-pointer rounded-md border border-[#E4ECF2] bg-white px-2 py-0.5 text-[11px] font-medium text-[#718096] hover:bg-[#F7FAFC]"
+                                    >
+                                      Reset (1)
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                            <span className="text-[11px] text-[#718096]">
+                              HSN {activeProduct.hsnCode} •{" "}
+                              {bootstrap.shopSettings.gstEnabled
+                                ? `Default GST ${activeProduct.gstRate}%`
+                                : "GST Disabled"}
+                            </span>
+                          </div>
                         </div>
                         <div className="flex flex-wrap gap-2">
                           {activeProduct.colors.map((c) => {
                             const isSelected =
-                              c.color === activeColorOption?.color;
+                              saleMode === "SET"
+                                ? selectedSetColors.some(
+                                    (sc) =>
+                                      sc.toLowerCase() ===
+                                      c.color.toLowerCase()
+                                  )
+                                : c.color === activeColorOption?.color;
                             const totalSetsInColor = c.sizeSets.reduce(
                               (max, s) =>
                                 Math.max(max, s.availableCompleteSets),
@@ -1246,14 +1580,25 @@ export function BillingClient({
                                 key={c.color}
                                 type="button"
                                 onClick={() => handleSelectColor(c.color)}
-                                className={`min-h-10 rounded-lg border px-3 py-1.5 text-left text-xs transition ${
+                                className={`inline-flex min-h-10 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-left text-xs transition ${
                                   isSelected
                                     ? "border-[#2787C9] bg-[#EAF5FC] text-[#1B679D] shadow-xs"
                                     : "border-[#E4ECF2] bg-white text-[#243447] hover:bg-[#F7FAFC]"
                                 }`}
                               >
+                                {saleMode === "SET" && c.sizeSets.length > 0 && (
+                                  <span
+                                    className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border text-[10px] ${
+                                      isSelected
+                                        ? "border-[#2787C9] bg-[#2787C9] text-white"
+                                        : "border-[#CBD8E3] bg-white text-transparent"
+                                    }`}
+                                  >
+                                    <Check className="h-3 w-3" />
+                                  </span>
+                                )}
                                 <span className="font-semibold">{c.color}</span>
-                                <span className="ml-1.5 text-[11px] text-[#718096]">
+                                <span className="text-[11px] text-[#718096]">
                                   {c.totalStockPieces} pcs
                                   {c.sizeSets.length > 0
                                     ? ` • ${totalSetsInColor} sets`
@@ -1271,7 +1616,24 @@ export function BillingClient({
                           <div className="grid grid-cols-2 gap-2 rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] p-1">
                             <button
                               type="button"
-                              onClick={() => setSaleMode("SET")}
+                              onClick={() => {
+                                setSaleMode("SET");
+                                const withSets = activeProduct.colors.filter(
+                                  (c) => c.sizeSets.length > 0
+                                );
+                                if (
+                                  selectedSetColors.length === 0 &&
+                                  withSets.length > 0
+                                ) {
+                                  const preferred =
+                                    withSets.find(
+                                      (c) =>
+                                        c.color === activeColorOption.color
+                                    ) ?? withSets[0];
+                                  setSelectedSetColors([preferred.color]);
+                                  setSelectedColor(preferred.color);
+                                }
+                              }}
                               className={`flex min-h-10 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition ${
                                 saleMode === "SET"
                                   ? "bg-[#2787C9] text-white shadow-xs"
@@ -1299,7 +1661,7 @@ export function BillingClient({
                           {/* TYPE 1: COMPLETE SIZE SET BUILDER         */}
                           {/* ========================================= */}
                           {saleMode === "SET" ? (
-                            activeColorOption.sizeSets.length === 0 ? (
+                            availableSetTemplates.length === 0 ? (
                               <div className="rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] p-4 text-center text-xs text-[#718096]">
                                 No active Size Sets configured for{" "}
                                 <strong>
@@ -1333,7 +1695,7 @@ export function BillingClient({
                                         setSelectedSizeSetId(e.target.value)
                                       }
                                     >
-                                      {activeColorOption.sizeSets.map((s) => (
+                                      {availableSetTemplates.map((s) => (
                                         <option key={s._id} value={s._id}>
                                           {s.setName} (
                                           {s.items
@@ -1351,8 +1713,9 @@ export function BillingClient({
                                       htmlFor="pos-set-count"
                                       className="text-xs"
                                     >
-                                      Number of Sets (Avail:{" "}
-                                      {activeSetRemainingSets})
+                                      {selectedSetRows.length > 1
+                                        ? `Sets per Colour (${selectedSetRows.length} selected)`
+                                        : `Number of Sets (Avail: ${activeSetRemainingSets})`}
                                     </Label>
                                     <div className="flex items-center gap-1.5">
                                       <Button
@@ -1360,13 +1723,15 @@ export function BillingClient({
                                         size="icon"
                                         variant="outline"
                                         aria-label="Decrease sets"
-                                        onClick={() =>
-                                          setSetCountInput(
-                                            String(
-                                              Math.max(1, parsedSetCount - 1)
-                                            )
-                                          )
-                                        }
+                                        onClick={() => {
+                                          const nextVal = String(
+                                            Math.max(1, parsedSetCount - 1)
+                                          );
+                                          setSetCountInput(nextVal);
+                                          if (selectedSetRows.length > 1) {
+                                            setSetCountsByColor({});
+                                          }
+                                        }}
                                       >
                                         <Minus className="h-3.5 w-3.5" />
                                       </Button>
@@ -1375,9 +1740,12 @@ export function BillingClient({
                                         type="number"
                                         min={1}
                                         value={setCountInput}
-                                        onChange={(e) =>
-                                          setSetCountInput(e.target.value)
-                                        }
+                                        onChange={(e) => {
+                                          setSetCountInput(e.target.value);
+                                          if (selectedSetRows.length > 1) {
+                                            setSetCountsByColor({});
+                                          }
+                                        }}
                                         className="text-center font-semibold tabular-nums"
                                       />
                                       <Button
@@ -1385,11 +1753,15 @@ export function BillingClient({
                                         size="icon"
                                         variant="outline"
                                         aria-label="Increase sets"
-                                        onClick={() =>
-                                          setSetCountInput(
-                                            String(parsedSetCount + 1)
-                                          )
-                                        }
+                                        onClick={() => {
+                                          const nextVal = String(
+                                            parsedSetCount + 1
+                                          );
+                                          setSetCountInput(nextVal);
+                                          if (selectedSetRows.length > 1) {
+                                            setSetCountsByColor({});
+                                          }
+                                        }}
                                       >
                                         <Plus className="h-3.5 w-3.5" />
                                       </Button>
@@ -1397,57 +1769,212 @@ export function BillingClient({
                                   </div>
                                 </div>
 
-                                {/* Size-wise stock required vs available preview */}
-                                <div className="space-y-1.5">
-                                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                                    <span className="font-medium text-[#243447]">
-                                      Size-wise Stock Deduction Preview:
-                                    </span>
-                                    <span className="font-semibold tabular-nums text-[#1B679D]">
-                                      Total Shirts:{" "}
-                                      {parsedSetCount *
-                                        activeSizeSet.totalShirtsPerSet}{" "}
-                                      pcs • Line Gross:{" "}
-                                      {formatPaiseINR(
-                                        activeSizeSet.finalSetPricePaise *
-                                          parsedSetCount
-                                      )}
-                                    </span>
+                                {/* Single-colour size breakdown OR multi-colour selected sets breakdown */}
+                                {selectedSetRows.length <= 1 ? (
+                                  <div className="space-y-1.5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                      <span className="font-medium text-[#243447]">
+                                        Size-wise Stock Deduction Preview:
+                                      </span>
+                                      <span className="font-semibold tabular-nums text-[#1B679D]">
+                                        Total Shirts:{" "}
+                                        {parsedSetCount *
+                                          activeSizeSet.totalShirtsPerSet}{" "}
+                                        pcs • Line Gross:{" "}
+                                        {formatPaiseINR(
+                                          activeSizeSet.finalSetPricePaise *
+                                            parsedSetCount
+                                        )}
+                                      </span>
+                                    </div>
+                                    <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
+                                      {activeSizeSet.items.map((item) => {
+                                        const req = item.qty * parsedSetCount;
+                                        const avail = Math.max(
+                                          0,
+                                          item.currentStock -
+                                            (queuedQtyByVariantId[
+                                              item.productVariantId
+                                            ] ?? 0)
+                                        );
+                                        const short = req > avail;
+                                        return (
+                                          <div
+                                            key={item.productVariantId}
+                                            className={`rounded-lg border px-2 py-1.5 text-center text-[11px] tabular-nums ${
+                                              short
+                                                ? "border-[#F1B8B6] bg-[#FDEEEE] text-[#A93532]"
+                                                : "border-[#E4ECF2] bg-white text-[#243447]"
+                                            }`}
+                                          >
+                                            <p className="font-bold">
+                                              {item.size}
+                                            </p>
+                                            <p>
+                                              Req: <strong>{req}</strong>
+                                            </p>
+                                            <p className="text-[10px] opacity-80">
+                                              Avail: {avail}
+                                            </p>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
                                   </div>
-                                  <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
-                                    {activeSizeSet.items.map((item) => {
-                                      const req = item.qty * parsedSetCount;
-                                      const avail = Math.max(
-                                        0,
-                                        item.currentStock -
-                                          (queuedQtyByVariantId[
-                                            item.productVariantId
-                                          ] ?? 0)
-                                      );
-                                      const short = req > avail;
-                                      return (
-                                        <div
-                                          key={item.productVariantId}
-                                          className={`rounded-lg border px-2 py-1.5 text-center text-[11px] tabular-nums ${
-                                            short
-                                              ? "border-[#F1B8B6] bg-[#FDEEEE] text-[#A93532]"
-                                              : "border-[#E4ECF2] bg-white text-[#243447]"
-                                          }`}
-                                        >
-                                          <p className="font-bold">
-                                            {item.size}
-                                          </p>
-                                          <p>
-                                            Req: <strong>{req}</strong>
-                                          </p>
-                                          <p className="text-[10px] opacity-80">
-                                            Avail: {avail}
-                                          </p>
-                                        </div>
-                                      );
-                                    })}
+                                ) : (
+                                  <div className="space-y-2">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                      <span className="font-semibold text-[#243447]">
+                                        Selected Colour Sets (
+                                        {selectedSetRows.length} colours)
+                                      </span>
+                                      <span className="font-semibold tabular-nums text-[#1B679D]">
+                                        {multiSetSummary.totalSets} set(s) •{" "}
+                                        {multiSetSummary.totalPieces} pcs •
+                                        Gross:{" "}
+                                        {formatPaiseINR(
+                                          multiSetSummary.totalGrossPaise
+                                        )}
+                                      </span>
+                                    </div>
+                                    <div className="space-y-1.5">
+                                      {selectedSetRows.map((row) => {
+                                        const short =
+                                          !row.matchedSet ||
+                                          row.requestedSets < 1 ||
+                                          row.requestedSets > row.remainingSets;
+                                        return (
+                                          <div
+                                            key={row.colorOpt.color}
+                                            className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
+                                              short
+                                                ? "border-[#F1B8B6] bg-[#FDEEEE]"
+                                                : "border-[#E4ECF2] bg-white"
+                                            }`}
+                                          >
+                                            <div className="min-w-0 flex-1">
+                                              <div className="flex flex-wrap items-center gap-1.5">
+                                                <span className="font-semibold text-[#243447]">
+                                                  {row.colorOpt.color}
+                                                </span>
+                                                <Badge
+                                                  variant={
+                                                    row.matchedSet &&
+                                                    row.remainingSets > 0
+                                                      ? "secondary"
+                                                      : "outline"
+                                                  }
+                                                  className="text-[10px] tabular-nums"
+                                                >
+                                                  Avail: {row.remainingSets} sets
+                                                </Badge>
+                                              </div>
+                                              <p className="text-[11px] text-[#718096]">
+                                                {row.matchedSet
+                                                  ? `${row.matchedSet.items.map((i) => `${i.size}×${i.qty}`).join(", ")} • ${formatPaiseINR(row.matchedSet.finalSetPricePaise)}/set`
+                                                  : `Set "${activeSizeSet.setName}" unavailable for this colour`}
+                                              </p>
+                                            </div>
+
+                                            <div className="flex items-center gap-2">
+                                              <div className="flex items-center gap-1">
+                                                <Button
+                                                  type="button"
+                                                  size="icon"
+                                                  variant="outline"
+                                                  className="h-8 w-8"
+                                                  aria-label={`Decrease sets for ${row.colorOpt.color}`}
+                                                  disabled={
+                                                    !row.matchedSet ||
+                                                    row.requestedSets <= 1
+                                                  }
+                                                  onClick={() =>
+                                                    setSetCountsByColor(
+                                                      (prev) => ({
+                                                        ...prev,
+                                                        [row.colorOpt.color]:
+                                                          String(
+                                                            Math.max(
+                                                              1,
+                                                              row.requestedSets -
+                                                                1
+                                                            )
+                                                          ),
+                                                      })
+                                                    )
+                                                  }
+                                                >
+                                                  <Minus className="h-3 w-3" />
+                                                </Button>
+                                                <Input
+                                                  type="number"
+                                                  min={1}
+                                                  aria-label={`Set count for ${row.colorOpt.color}`}
+                                                  value={row.rawCount}
+                                                  onChange={(e) =>
+                                                    setSetCountsByColor(
+                                                      (prev) => ({
+                                                        ...prev,
+                                                        [row.colorOpt.color]:
+                                                          e.target.value,
+                                                      })
+                                                    )
+                                                  }
+                                                  className="h-8 w-14 text-center text-xs font-semibold tabular-nums"
+                                                />
+                                                <Button
+                                                  type="button"
+                                                  size="icon"
+                                                  variant="outline"
+                                                  className="h-8 w-8"
+                                                  aria-label={`Increase sets for ${row.colorOpt.color}`}
+                                                  disabled={
+                                                    !row.matchedSet ||
+                                                    row.requestedSets >=
+                                                      row.remainingSets
+                                                  }
+                                                  onClick={() =>
+                                                    setSetCountsByColor(
+                                                      (prev) => ({
+                                                        ...prev,
+                                                        [row.colorOpt.color]:
+                                                          String(
+                                                            row.requestedSets +
+                                                              1
+                                                          ),
+                                                      })
+                                                    )
+                                                  }
+                                                >
+                                                  <Plus className="h-3 w-3" />
+                                                </Button>
+                                              </div>
+
+                                              <span className="w-20 text-right font-semibold tabular-nums text-[#243447]">
+                                                {formatPaiseINR(
+                                                  row.lineGrossPaise
+                                                )}
+                                              </span>
+
+                                              <button
+                                                type="button"
+                                                aria-label={`Deselect ${row.colorOpt.color}`}
+                                                onClick={() =>
+                                                  handleSelectColor(
+                                                    row.colorOpt.color
+                                                  )
+                                                }
+                                                className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#718096] hover:bg-[#FDEEEE] hover:text-[#D9534F]"
+                                              >
+                                                <X className="h-3.5 w-3.5" />
+                                              </button>
+                                            </div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
                                   </div>
-                                </div>
+                                )}
 
                                 {/* Optional Discount + GST + Add CTA */}
                                 <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
@@ -1518,13 +2045,16 @@ export function BillingClient({
                                       type="button"
                                       onClick={handleAddSizeSet}
                                       disabled={
-                                        parsedSetCount < 1 ||
-                                        parsedSetCount > activeSetRemainingSets
+                                        selectedSetRows.length === 0 ||
+                                        multiSetSummary.hasInvalid ||
+                                        multiSetSummary.validColors === 0
                                       }
                                       className="w-full"
                                     >
                                       <Plus className="h-4 w-4" />
-                                      Add Set
+                                      {selectedSetRows.length > 1
+                                        ? `Add ${selectedSetRows.length} Colour Sets`
+                                        : "Add Set"}
                                     </Button>
                                   </div>
                                 </div>
