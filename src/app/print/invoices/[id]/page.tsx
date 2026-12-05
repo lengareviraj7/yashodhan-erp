@@ -39,10 +39,12 @@ export default async function DedicatedInvoicePrintPage({
     throw error;
   }
 
-  const initialFormat = normalizePrintFormat(
-    format,
-    detail.shopSettings.defaultPrintFormat || "A5"
-  );
+  const settingsFmt = detail.shopSettings.defaultPrintFormat;
+  const fallbackFmt =
+    settingsFmt === "THERMAL_80" || settingsFmt === "A4"
+      ? settingsFmt
+      : "CLASSIC";
+  const initialFormat = normalizePrintFormat(format, fallbackFmt);
 
   return (
     <InvoicePrintView

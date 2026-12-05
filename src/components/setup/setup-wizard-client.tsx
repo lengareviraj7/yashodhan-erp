@@ -104,7 +104,7 @@ export interface InitialSetupStatusDTO {
     taxCategories?: TaxCategoryConfig[];
     taxMode: "EXCLUSIVE" | "INCLUSIVE";
     roundOffEnabled: boolean;
-    defaultPrintFormat: "A5" | "A4" | "THERMAL_80";
+    defaultPrintFormat: "CLASSIC" | "A5" | "A4" | "THERMAL_80";
     invoicePrefix: string;
     invoiceShowSizeBreakdown: boolean;
     invoiceShowBankDetails: boolean;
@@ -1322,13 +1322,15 @@ export function SetupWizardClient(props: {
                             setProfile({
                               ...profile,
                               defaultPrintFormat: e.target.value as
+                                | "CLASSIC"
                                 | "A5"
                                 | "A4"
                                 | "THERMAL_80",
                             })
                           }
                         >
-                          <option value="A5">A5 Portrait (Wholesale Default)</option>
+                          <option value="CLASSIC">Classic Wholesale Bill (Default)</option>
+                          <option value="A5">A5 Portrait</option>
                           <option value="A4">A4 Commercial</option>
                           <option value="THERMAL_80">80mm Thermal</option>
                         </NativeSelect>

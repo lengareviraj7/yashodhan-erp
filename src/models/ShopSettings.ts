@@ -17,7 +17,7 @@ import {
 } from "@/lib/domain/settings-defaults";
 
 export type ShopTaxMode = "EXCLUSIVE" | "INCLUSIVE";
-export type InvoicePrintFormat = "A5" | "A4" | "THERMAL_80";
+export type InvoicePrintFormat = "CLASSIC" | "A5" | "A4" | "THERMAL_80";
 
 export interface IShopSettings {
   _id: Types.ObjectId;
@@ -171,9 +171,9 @@ const ShopSettingsSchema = new Schema<IShopSettings>(
     roundOffEnabled: { type: Boolean, required: true, default: true },
     defaultPrintFormat: {
       type: String,
-      enum: ["A5", "A4", "THERMAL_80"],
+      enum: ["CLASSIC", "A5", "A4", "THERMAL_80"],
       required: true,
-      default: "A5",
+      default: "CLASSIC",
     },
     invoiceShowSizeBreakdown: { type: Boolean, required: true, default: true },
     invoiceShowBankDetails: { type: Boolean, required: true, default: true },

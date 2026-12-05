@@ -93,7 +93,7 @@ export const setupBusinessProfileSchema = z.object({
   defaultGstRate: z.coerce.number().min(0).max(40).default(5),
   taxMode: z.enum(["EXCLUSIVE", "INCLUSIVE"]).default("EXCLUSIVE"),
   roundOffEnabled: z.boolean().default(true),
-  defaultPrintFormat: z.enum(["A5", "A4", "THERMAL_80"]).default("A5"),
+  defaultPrintFormat: z.enum(["CLASSIC", "A5", "A4", "THERMAL_80"]).default("CLASSIC"),
   invoicePrefix: z
     .string()
     .trim()

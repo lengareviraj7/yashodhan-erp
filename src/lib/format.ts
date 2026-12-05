@@ -195,13 +195,39 @@ export function amountInWordsINR(amountPaise: number): string {
   return `Rupees ${rupeesWords} Only`;
 }
 
-export type PrintFormatOption = "A5" | "A4" | "THERMAL_80";
+export function formatTime(
+  date: string | Date | null | undefined,
+  timeZone = "Asia/Kolkata"
+): string {
+  if (!date) return "—";
+  const d = typeof date === "string" ? new Date(date) : date;
+  if (Number.isNaN(d.getTime())) return "—";
+  return new Intl.DateTimeFormat("en-IN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+    timeZone,
+  }).format(d);
+}
+
+export function formatPlainINR(amountPaise: number): string {
+  const safe = Number.isFinite(amountPaise) ? paiseToRupees(amountPaise) : 0;
+  return new Intl.NumberFormat("en-IN", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(safe);
+}
+
+export type PrintFormatOption = "CLASSIC" | "A5" | "A4" | "THERMAL_80";
 
 export function normalizePrintFormat(
   raw?: string | null,
-  fallback: PrintFormatOption = "A5"
+  fallback: PrintFormatOption = "CLASSIC"
 ): PrintFormatOption {
   const upper = (raw || "").trim().toUpperCase();
+  if (upper === "CLASSIC" || upper === "STANDARD" || upper === "BILL") {
+    return "CLASSIC";
+  }
   if (upper === "A5") return "A5";
   if (upper === "A4") return "A4";
   if (upper === "THERMAL_80" || upper === "THERMAL" || upper === "80MM") {

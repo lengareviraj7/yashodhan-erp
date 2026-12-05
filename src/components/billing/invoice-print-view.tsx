@@ -21,6 +21,8 @@ import {
   amountInWordsINR,
   formatDate,
   formatPaiseINR,
+  formatPlainINR,
+  formatTime,
   normalizePrintFormat,
   type PrintFormatOption,
 } from "@/lib/format";
@@ -42,13 +44,13 @@ interface InvoicePrintViewProps {
 }
 
 function getPageCssRule(format: PrintFormatOption): string {
-  if (format === "A4") {
+  if (format === "CLASSIC" || format === "A4") {
     return "@media print { @page { size: A4 portrait; margin: 10mm; } }";
   }
   if (format === "THERMAL_80") {
     return "@media print { @page { size: 80mm auto; margin: 3mm 2.5mm; } }";
   }
-  // A5 portrait is default
+  // A5 portrait
   return "@media print { @page { size: A5 portrait; margin: 7mm; } }";
 }
 
@@ -134,10 +136,12 @@ export function InvoicePrintView({
   backLabel = "Back to Wholesale Billing",
   onNewInvoice,
 }: InvoicePrintViewProps) {
-  const defaultFmt = normalizePrintFormat(
-    initialFormat ?? shopSettings.defaultPrintFormat,
-    "A5"
-  );
+  const settingsFmt = shopSettings.defaultPrintFormat;
+  const fallbackFmt: PrintFormatOption =
+    settingsFmt === "THERMAL_80" || settingsFmt === "A4"
+      ? settingsFmt
+      : "CLASSIC";
+  const defaultFmt = normalizePrintFormat(initialFormat ?? fallbackFmt, "CLASSIC");
   const [printFormat, setPrintFormat] = useState<PrintFormatOption>(defaultFmt);
   const styleElementId = useId();
 
@@ -226,11 +230,13 @@ export function InvoicePrintView({
   );
 
   const dedicatedPrintUrl = `/print/invoices/${invoice._id}?format=${
-    printFormat === "THERMAL_80"
-      ? "thermal80"
-      : printFormat === "A4"
-        ? "a4"
-        : "a5"
+    printFormat === "CLASSIC"
+      ? "classic"
+      : printFormat === "THERMAL_80"
+        ? "thermal80"
+        : printFormat === "A4"
+          ? "a4"
+          : "a5"
   }`;
 
   const returnPolicyText =
@@ -239,8 +245,77 @@ export function InvoicePrintView({
 
   const termsText = shopSettings.termsAndConditions?.trim() || "";
 
+  const isClassic = printFormat === "CLASSIC";
   const isThermal = printFormat === "THERMAL_80";
   const isA5 = printFormat === "A5";
+
+  const classicRows = useMemo(() => {
+    const rows: Array<{
+      key: string;
+      description: string;
+      qty: string;
+      rate: string;
+      discPct: string;
+      total: string;
+      totalPaise: number;
+    }> = [];
+
+    invoice.sizeSetLines.forEach((line, idx) => {
+      const sizesSummary = line.variantBreakdown
+        .map((vb) => `${vb.size}×${vb.totalQty}`)
+        .join(", ");
+      const gstSuffix =
+        invoice.gstEnabled && line.gstRate > 0 ? ` (GST ${line.gstRate}%)` : "";
+      const discPct =
+        line.discountPaise > 0 && line.grossAmountPaise > 0
+          ? `${((line.discountPaise * 100) / line.grossAmountPaise)
+              .toFixed(1)
+              .replace(/\.0$/, "")}%`
+          : "";
+      rows.push({
+        key: `classic-set-${line.sizeSetId}-${idx}`,
+        description: `${line.productName} (${line.styleCode}) - ${line.color} | ${line.setName}${sizesSummary ? ` [${sizesSummary}]` : ""}${gstSuffix}`,
+        qty: `${line.setCount} Set (${line.totalPieces} Pcs)`,
+        rate: formatPlainINR(line.setRatePaise),
+        discPct,
+        total: formatPlainINR(line.lineTotalPaise),
+        totalPaise: line.lineTotalPaise,
+      });
+    });
+
+    invoice.looseLines.forEach((line, idx) => {
+      const gstSuffix =
+        invoice.gstEnabled && line.gstRate > 0 ? ` (GST ${line.gstRate}%)` : "";
+      const discPct =
+        line.discountPaise > 0 && line.grossAmountPaise > 0
+          ? `${((line.discountPaise * 100) / line.grossAmountPaise)
+              .toFixed(1)
+              .replace(/\.0$/, "")}%`
+          : "";
+      rows.push({
+        key: `classic-loose-${line.productVariantId}-${idx}`,
+        description: `${line.productName} (${line.styleCode}) - ${line.color} | Size ${line.size}${gstSuffix}`,
+        qty: `${line.quantity} Pcs`,
+        rate: formatPlainINR(line.ratePerPiecePaise),
+        discPct,
+        total: formatPlainINR(line.lineTotalPaise),
+        totalPaise: line.lineTotalPaise,
+      });
+    });
+
+    return rows;
+  }, [invoice]);
+
+  const classicPageTotalPaise = useMemo(
+    () => classicRows.reduce((sum, r) => sum + r.totalPaise, 0),
+    [classicRows]
+  );
+
+  const classicTotalRowSlots = Math.max(17, classicRows.length);
+  const classicShopLocation =
+    [shopSettings.address, shopSettings.village, shopSettings.city]
+      .filter(Boolean)
+      .join(", ") || "TASGAON MANERAJURI ROAD";
 
   return (
     <div className="min-w-0 space-y-3 print:space-y-0">
@@ -301,6 +376,19 @@ export function InvoicePrintView({
             </span>
             <button
               type="button"
+              onClick={() => setPrintFormat("CLASSIC")}
+              aria-pressed={printFormat === "CLASSIC"}
+              className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                printFormat === "CLASSIC"
+                  ? "border-[#2787C9] bg-[#EAF5FC] text-[#1B679D]"
+                  : "border-[#E4ECF2] bg-[#F7FAFC] text-[#556477] hover:bg-white hover:text-[#243447]"
+              }`}
+            >
+              <FileText className="h-3.5 w-3.5" />
+              Classic Bill (Default)
+            </button>
+            <button
+              type="button"
               onClick={() => setPrintFormat("A5")}
               aria-pressed={printFormat === "A5"}
               className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
@@ -310,7 +398,7 @@ export function InvoicePrintView({
               }`}
             >
               <FileText className="h-3.5 w-3.5" />
-              A5 Portrait (Default)
+              A5 Detailed
             </button>
             <button
               type="button"
@@ -323,7 +411,7 @@ export function InvoicePrintView({
               }`}
             >
               <ScrollText className="h-3.5 w-3.5" />
-              A4 Portrait
+              A4 Detailed
             </button>
             <button
               type="button"
@@ -426,7 +514,246 @@ export function InvoicePrintView({
       {/* PRINTABLE COMMERCIAL WHOLESALE INVOICE CANVAS                     */}
       {/* ================================================================= */}
       <div className="w-full min-w-0 overflow-x-auto pb-2 print:overflow-visible print:pb-0">
-        {isThermal ? (
+        {isClassic ? (
+          /* --------------------------------------------------------------- */
+          /* FORMAT 0 (DEFAULT): CLASSIC YASHODHAN WHOLESALER BILL TEMPLATE  */
+          /* --------------------------------------------------------------- */
+          <article
+            aria-label={`Wholesale invoice ${invoice.invoiceNumber} (Classic Bill)`}
+            data-print-format="CLASSIC"
+            className="print-container mx-auto w-[740px] max-w-none bg-white font-serif text-[12px] leading-snug text-[#111] shadow-[0_1px_3px_rgba(0,0,0,0.08)] sm:w-full sm:max-w-[210mm] print:w-full print:max-w-none print:text-[11px] print:shadow-none"
+          >
+            <div className="border border-[#222] bg-white px-7 py-6 sm:px-9 sm:py-7 print:border print:border-[#222] print:p-5">
+            {/* Header */}
+            <header className="text-center">
+              <h1 className="text-[22px] font-bold uppercase tracking-wide text-[#111] print:text-[20px]">
+                {shopSettings.companyName || "YASHODHAN WHOLESALER"}
+              </h1>
+              <p className="mt-1 text-[11px] uppercase tracking-wider text-[#222]">
+                {classicShopLocation}
+              </p>
+              <p className="mt-4 text-[14px] font-bold uppercase tracking-widest text-[#111]">
+                INVOICE
+              </p>
+            </header>
+
+            {/* Buyer & Bill Info */}
+            <section className="vf-invoice-avoid-break mt-4 grid grid-cols-12 gap-6 text-[11.5px]">
+              <div className="col-span-7 space-y-1.5">
+                <div className="flex items-baseline gap-2">
+                  <span className="shrink-0 font-normal">NAME :</span>
+                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-semibold">
+                    {invoice.customerName}
+                    {invoice.customerVillage
+                      ? ` (${invoice.customerVillage})`
+                      : ""}
+                  </span>
+                </div>
+                <div className="flex items-baseline gap-2">
+                  <span className="shrink-0 font-normal">CUST. GSTIN :</span>
+                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-mono text-[11px] font-semibold">
+                    {invoice.customerGstin || "\u00A0"}
+                  </span>
+                </div>
+                <div className="flex items-baseline gap-2">
+                  <span className="shrink-0 font-normal">MOB. NO :</span>
+                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-semibold">
+                    {invoice.customerPhone || "\u00A0"}
+                  </span>
+                </div>
+              </div>
+
+              <div className="col-span-5 space-y-1.5">
+                <div className="flex items-baseline gap-2">
+                  <span className="w-[62px] shrink-0 font-normal">BILL NO</span>
+                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-mono font-bold">
+                    {invoice.invoiceNumber}
+                  </span>
+                </div>
+                <div className="flex items-baseline gap-2">
+                  <span className="w-[62px] shrink-0 font-normal">DATE</span>
+                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-semibold">
+                    {formatDate(
+                      invoice.invoiceDate,
+                      shopSettings.dateFormat ?? "DD/MM/YYYY",
+                      shopSettings.timeZone
+                    )}
+                  </span>
+                </div>
+                <div className="flex items-baseline gap-2">
+                  <span className="w-[62px] shrink-0 font-normal">TIME</span>
+                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-semibold">
+                    {formatTime(invoice.createdAt, shopSettings.timeZone)}
+                  </span>
+                </div>
+              </div>
+            </section>
+
+            {/* Subtle top rule lines matching form layout */}
+            <div className="mt-4 w-[42%] space-y-2">
+              <div className="border-b border-[#444]" />
+              <div className="w-8 border-b border-[#444]" />
+            </div>
+
+            {/* 6-Column Classic Item Table (17 Ruled Rows) */}
+            <section className="mt-2.5">
+              <table className="vf-invoice-table w-full table-fixed border-collapse border border-[#222] text-[11.5px] print:text-[10.5px]">
+                <colgroup>
+                  <col style={{ width: "6.5%" }} />
+                  <col style={{ width: "47.5%" }} />
+                  <col style={{ width: "12%" }} />
+                  <col style={{ width: "11%" }} />
+                  <col style={{ width: "9%" }} />
+                  <col style={{ width: "14%" }} />
+                </colgroup>
+                <thead>
+                  <tr className="border-b border-[#222] bg-white font-semibold text-[#111]">
+                    <th className="border-r border-[#222] px-1.5 py-1.5 text-center">
+                      SN.
+                    </th>
+                    <th className="border-r border-[#222] px-2 py-1.5 text-center">
+                      Description Of Goods
+                    </th>
+                    <th className="border-r border-[#222] px-1.5 py-1.5 text-center">
+                      Qty.
+                    </th>
+                    <th className="border-r border-[#222] px-1.5 py-1.5 text-center">
+                      Rate
+                    </th>
+                    <th className="border-r border-[#222] px-1.5 py-1.5 text-center">
+                      Dis.%
+                    </th>
+                    <th className="px-1.5 py-1.5 text-center">Total</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {Array.from({ length: classicTotalRowSlots }).map((_, idx) => {
+                    const row = classicRows[idx];
+                    return (
+                      <tr
+                        key={row?.key ?? `classic-empty-${idx}`}
+                        className="border-b border-[#333]"
+                      >
+                        <td className="border-r border-[#222] px-1 py-1 text-center tabular-nums">
+                          {idx + 1}
+                        </td>
+                        <td className="border-r border-[#222] px-2 py-1 break-words">
+                          {row ? row.description : "\u00A0"}
+                        </td>
+                        <td className="border-r border-[#222] px-1.5 py-1 text-center tabular-nums">
+                          {row ? row.qty : ""}
+                        </td>
+                        <td className="border-r border-[#222] px-1.5 py-1 text-right tabular-nums">
+                          {row ? row.rate : ""}
+                        </td>
+                        <td className="border-r border-[#222] px-1.5 py-1 text-right tabular-nums">
+                          {row ? row.discPct : ""}
+                        </td>
+                        <td className="px-1.5 py-1 text-right font-semibold tabular-nums">
+                          {row ? row.total : ""}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </section>
+
+            {/* Below Table Totals & Payment */}
+            <section className="vf-invoice-avoid-break mt-2.5 space-y-2 text-[11.5px]">
+              <div className="grid grid-cols-12 items-baseline gap-4">
+                <div className="col-span-8 flex items-baseline gap-2">
+                  <span className="shrink-0">Rs.</span>
+                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-medium">
+                    {amountInWordsINR(invoice.grandTotalPaise)}
+                  </span>
+                </div>
+                <div className="col-span-4 flex items-baseline gap-2">
+                  <span className="shrink-0">Page Total :</span>
+                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 text-right font-semibold tabular-nums">
+                    {formatPlainINR(classicPageTotalPaise)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-12 items-start gap-6 pt-2">
+                <div className="col-span-7 space-y-1.5">
+                  <div className="flex items-baseline gap-2">
+                    <span className="shrink-0">Cash Paid :</span>
+                    <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-semibold tabular-nums">
+                      {formatPlainINR(invoice.paidAmountPaise)}
+                      {invoice.paymentMode !== "CASH"
+                        ? ` (${invoice.paymentMode.replaceAll("_", " ")})`
+                        : ""}
+                    </span>
+                  </div>
+                  {invoice.balanceDuePaise > 0 && (
+                    <div className="flex items-baseline gap-2">
+                      <span className="shrink-0">Balance Due :</span>
+                      <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-semibold tabular-nums">
+                        {formatPlainINR(invoice.balanceDuePaise)}
+                      </span>
+                    </div>
+                  )}
+                  {invoice.notes && (
+                    <p className="pt-1 text-[10.5px] text-[#333]">
+                      Note: {invoice.notes}
+                    </p>
+                  )}
+                </div>
+
+                <div className="col-span-5 space-y-1.5 tabular-nums">
+                  <div className="flex items-baseline gap-2">
+                    <span className="w-[78px] shrink-0">Total :</span>
+                    <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 text-right font-medium">
+                      {formatPlainINR(invoice.grossAmountPaise)}
+                    </span>
+                  </div>
+                  {invoice.gstEnabled && invoice.totalGstPaise > 0 && (
+                    <div className="flex items-baseline gap-2">
+                      <span className="w-[78px] shrink-0">GST :</span>
+                      <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 text-right font-medium">
+                        {formatPlainINR(invoice.totalGstPaise)}
+                      </span>
+                    </div>
+                  )}
+                  <div className="flex items-baseline gap-2">
+                    <span className="w-[78px] shrink-0">Discount :</span>
+                    <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 text-right font-medium">
+                      {formatPlainINR(invoice.discountPaise)}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-2">
+                    <span className="w-[78px] shrink-0 font-bold">
+                      G. Total :
+                    </span>
+                    <span className="min-w-0 flex-1 border-b border-[#222] pb-0.5 text-right text-[13px] font-bold">
+                      {formatPlainINR(invoice.grandTotalPaise)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* Footer */}
+            <footer className="vf-invoice-avoid-break mt-6 border-t border-[#444] pt-3">
+              <div className="flex max-w-[320px] items-baseline gap-2 text-[11.5px]">
+                <span className="shrink-0">GSTIN :</span>
+                <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-mono font-semibold">
+                  {shopSettings.gstin || "\u00A0"}
+                </span>
+              </div>
+
+              <div className="mt-4 space-y-2 text-[11.5px] font-bold uppercase tracking-wide text-[#111]">
+                <p>GOODS ONCE SOLD WILL NOT BE TAKEN BACK.</p>
+                <p>NO EXCHANGE WITHOUT BILL &amp; BARCODE.</p>
+                <p>EXCHANGE TIME 1 PM TO 4 PM</p>
+                <p className="pt-1">THANK YOU !!! &nbsp;&nbsp; VISIT AGAIN !!!</p>
+              </div>
+            </footer>
+            </div>
+          </article>
+        ) : isThermal ? (
           /* --------------------------------------------------------------- */
           /* FORMAT 3: 80MM THERMAL RECEIPT FORMAT                           */
           /* --------------------------------------------------------------- */

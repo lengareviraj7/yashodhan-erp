@@ -95,7 +95,7 @@ export interface SettingsDTO {
   taxCategories: TaxCategoryConfig[];
   taxMode: "EXCLUSIVE" | "INCLUSIVE";
   roundOffEnabled: boolean;
-  defaultPrintFormat: "A5" | "A4" | "THERMAL_80";
+  defaultPrintFormat: "CLASSIC" | "A5" | "A4" | "THERMAL_80";
   invoiceShowSizeBreakdown: boolean;
   invoiceShowBankDetails: boolean;
   upiId: string;
@@ -1336,13 +1336,15 @@ export function SettingsClient({
                         setSettings({
                           ...settings,
                           defaultPrintFormat: e.target.value as
+                            | "CLASSIC"
                             | "A5"
                             | "A4"
                             | "THERMAL_80",
                         })
                       }
                     >
-                      <option value="A5">A5 Portrait (Default)</option>
+                      <option value="CLASSIC">Classic Wholesale Bill (Default)</option>
+                      <option value="A5">A5 Portrait</option>
                       <option value="A4">A4 Portrait</option>
                       <option value="THERMAL_80">80mm Thermal</option>
                     </NativeSelect>

@@ -106,9 +106,9 @@ export const companySettingsSchema = z.object({
   taxMode: z.enum(["EXCLUSIVE", "INCLUSIVE"]).optional().default("EXCLUSIVE"),
   roundOffEnabled: z.boolean().optional().default(true),
   defaultPrintFormat: z
-    .enum(["A5", "A4", "THERMAL_80"])
+    .enum(["CLASSIC", "A5", "A4", "THERMAL_80"])
     .optional()
-    .default("A5"),
+    .default("CLASSIC"),
   invoiceShowSizeBreakdown: z.boolean().optional().default(true),
   invoiceShowBankDetails: z.boolean().optional().default(true),
   upiId: z.string().trim().max(100).optional().default(""),
