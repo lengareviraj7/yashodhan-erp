@@ -23,6 +23,7 @@ import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/components/ui/toast";
 import { StatusBadge } from "@/components/shared/status-badge";
+import { validateStockAdjustmentInput } from "@/lib/validation/phase2";
 import type {
   FinishedAdjustmentAction,
   InventoryProductDTO,
@@ -102,6 +103,7 @@ function StockAdjustmentForm({
   const [quantity, setQuantity] = useState("1");
   const [reason, setReason] = useState("");
   const [confirmAdjustment, setConfirmAdjustment] = useState(false);
+  const [submitAttempted, setSubmitAttempted] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const activeProduct = useMemo(
@@ -141,35 +143,38 @@ function StockAdjustmentForm({
     setSelectedVariantId(group?.variants[0]?._id ?? "");
   }
 
-  const parsedQty = Math.trunc(Number(quantity) || 0);
   const currentSellable = activeVariant?.currentStock ?? 0;
   const currentDefective = activeVariant?.defectiveStock ?? 0;
 
-  let nextSellable = currentSellable;
-  let nextDefective = currentDefective;
-  if (parsedQty > 0) {
-    switch (adjustmentAction) {
-      case "INCREASE_SELLABLE":
-        nextSellable = currentSellable + parsedQty;
-        break;
-      case "DECREASE_SELLABLE":
-        nextSellable = currentSellable - parsedQty;
-        break;
-      case "MARK_DAMAGED":
-        nextSellable = currentSellable - parsedQty;
-        nextDefective = currentDefective + parsedQty;
-        break;
-      case "WRITE_OFF_DEFECTIVE":
-        nextDefective = currentDefective - parsedQty;
-        break;
-      case "RESTORE_DEFECTIVE":
-        nextDefective = currentDefective - parsedQty;
-        nextSellable = currentSellable + parsedQty;
-        break;
-    }
-  }
+  const validation = useMemo(
+    () =>
+      validateStockAdjustmentInput({
+        hasVariant: Boolean(activeVariant),
+        adjustmentAction,
+        quantityRaw: quantity,
+        currentSellable,
+        currentDefective,
+        reason,
+        confirmAdjustment,
+      }),
+    [
+      activeVariant,
+      adjustmentAction,
+      quantity,
+      currentSellable,
+      currentDefective,
+      reason,
+      confirmAdjustment,
+    ]
+  );
 
-  const wouldGoNegative = nextSellable < 0 || nextDefective < 0;
+  const parsedQty = validation.parsedQuantity;
+  const nextSellable = validation.nextSellable;
+  const nextDefective = validation.nextDefective;
+  const wouldGoNegative = validation.wouldGoNegative;
+  const isDefectiveSourceAction =
+    adjustmentAction === "RESTORE_DEFECTIVE" ||
+    adjustmentAction === "WRITE_OFF_DEFECTIVE";
   const actionMeta = ACTION_OPTIONS.find((a) => a.value === adjustmentAction);
   const nextStatus =
     nextSellable <= 0
@@ -180,43 +185,13 @@ function StockAdjustmentForm({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!activeVariant) {
+    setSubmitAttempted(true);
+
+    if (!validation.valid || !activeVariant) {
       toast({
         variant: "error",
-        title: "Select a shirt size variant",
-      });
-      return;
-    }
-    if (parsedQty <= 0) {
-      toast({
-        variant: "error",
-        title: "Quantity must be at least 1 piece",
-      });
-      return;
-    }
-    if (wouldGoNegative) {
-      toast({
-        variant: "error",
-        title: "Negative stock not permitted",
-        description:
-          nextSellable < 0
-            ? `Only ${currentSellable} sellable pieces available.`
-            : `Only ${currentDefective} defective pieces available.`,
-      });
-      return;
-    }
-    if (reason.trim().length < 5) {
-      toast({
-        variant: "error",
-        title: "Enter an adjustment reason (minimum 5 characters)",
-      });
-      return;
-    }
-    if (!confirmAdjustment) {
-      toast({
-        variant: "error",
-        title: "Confirmation required",
-        description: "Check the confirmation box before applying this stock change.",
+        title: validation.firstErrorTitle || "Check adjustment details",
+        description: validation.firstErrorDescription,
       });
       return;
     }
@@ -262,7 +237,7 @@ function StockAdjustmentForm({
   }
 
   return (
-    <form onSubmit={handleSubmit} className="space-y-4">
+    <form onSubmit={handleSubmit} noValidate className="space-y-4">
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div className="space-y-1.5 sm:col-span-2">
           <Label htmlFor="adj-product">Product Style *</Label>
@@ -306,12 +281,20 @@ function StockAdjustmentForm({
           >
             {(activeColorGroup?.variants ?? []).map((v) => (
               <option key={v._id} value={v._id}>
-                {v.size} ({v.sku}) — {v.currentStock} pcs
+                {v.size} ({v.sku}) —{" "}
+                {isDefectiveSourceAction
+                  ? `Defective: ${v.defectiveStock} pcs`
+                  : `Sellable: ${v.currentStock} pcs`}
               </option>
             ))}
           </NativeSelect>
         </div>
       </div>
+      {submitAttempted && validation.variantError && (
+        <p className="text-xs font-medium text-[#D9534F]">
+          {validation.variantError}
+        </p>
+      )}
 
       <div className="space-y-1.5">
         <Label htmlFor="adj-action">Adjustment Type *</Label>
@@ -344,8 +327,13 @@ function StockAdjustmentForm({
           value={quantity}
           onChange={(e) => setQuantity(e.target.value)}
           disabled={submitting}
-          required
+          aria-invalid={Boolean(validation.quantityError)}
         />
+        {validation.quantityError && (
+          <p className="text-xs font-medium text-[#D9534F]">
+            {validation.quantityError}
+          </p>
+        )}
       </div>
 
       {activeVariant && (
@@ -406,7 +394,9 @@ function StockAdjustmentForm({
           {wouldGoNegative && (
             <p className="mt-2 flex items-center gap-1.5 text-xs font-medium text-[#D9534F]">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-              Negative stock is not permitted. Reduce quantity to proceed.
+              {nextSellable < 0
+                ? `Only ${currentSellable} sellable pcs currently in stock. Reduce quantity to proceed.`
+                : `Only ${currentDefective} defective pcs currently in stock. Reduce quantity to proceed.`}
             </p>
           )}
         </div>
@@ -421,22 +411,50 @@ function StockAdjustmentForm({
           value={reason}
           onChange={(e) => setReason(e.target.value)}
           disabled={submitting}
-          required
+          aria-invalid={submitAttempted && Boolean(validation.reasonError)}
         />
+        <p
+          className={`text-xs ${
+            validation.reasonError
+              ? submitAttempted || validation.reasonLength > 300
+                ? "font-medium text-[#D9534F]"
+                : "text-[#9C5700]"
+              : "text-[#718096]"
+          }`}
+        >
+          {validation.reasonLength < 5
+            ? `${validation.reasonLength}/5 minimum characters`
+            : validation.reasonLength > 300
+              ? `${validation.reasonLength}/300 maximum characters exceeded`
+              : `${validation.reasonLength}/5 minimum characters (ready)`}
+        </p>
       </div>
 
-      <label className="flex min-h-11 cursor-pointer items-start gap-2.5 rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] p-3 text-xs text-[#243447]">
-        <input
-          type="checkbox"
-          checked={confirmAdjustment}
-          onChange={(e) => setConfirmAdjustment(e.target.checked)}
-          className="mt-0.5 h-4 w-4 shrink-0 rounded border-[#CBD5E1] text-[#2787C9] focus:ring-[#2787C9]"
-          disabled={submitting}
-        />
-        <span>
-          I confirm this manual inventory adjustment is verified and authorize recording an immutable Stock Movement & Audit Log entry.
-        </span>
-      </label>
+      <div className="space-y-1">
+        <label className="flex min-h-11 cursor-pointer items-start gap-2.5 rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] p-3 text-xs text-[#243447]">
+          <input
+            type="checkbox"
+            checked={confirmAdjustment}
+            onChange={(e) => setConfirmAdjustment(e.target.checked)}
+            className="mt-0.5 h-4 w-4 shrink-0 rounded border-[#CBD5E1] text-[#2787C9] focus:ring-[#2787C9]"
+            disabled={submitting}
+          />
+          <span>
+            I confirm this manual inventory adjustment is verified and authorize recording an immutable Stock Movement & Audit Log entry.
+          </span>
+        </label>
+        {!confirmAdjustment && (
+          <p
+            className={`px-1 text-xs ${
+              submitAttempted
+                ? "font-medium text-[#D9534F]"
+                : "text-[#9C5700]"
+            }`}
+          >
+            Tick to confirm this adjustment
+          </p>
+        )}
+      </div>
 
       <DialogFooter className="gap-2 sm:gap-0">
         <Button
@@ -447,17 +465,7 @@ function StockAdjustmentForm({
         >
           Cancel
         </Button>
-        <Button
-          type="submit"
-          disabled={
-            submitting ||
-            !activeVariant ||
-            parsedQty <= 0 ||
-            wouldGoNegative ||
-            reason.trim().length < 5 ||
-            !confirmAdjustment
-          }
-        >
+        <Button type="submit" disabled={submitting}>
           {submitting ? (
             <>
               <Loader2 className="h-4 w-4 animate-spin" />

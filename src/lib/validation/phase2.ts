@@ -436,6 +436,135 @@ export const finishedStockAdjustmentSchema = z.object({
     }),
 });
 
+export type StockAdjustmentActionInput = z.infer<
+  typeof finishedStockAdjustmentSchema
+>["adjustmentAction"];
+
+export interface StockAdjustmentFormValidationResult {
+  valid: boolean;
+  parsedQuantity: number;
+  nextSellable: number;
+  nextDefective: number;
+  wouldGoNegative: boolean;
+  reasonLength: number;
+  variantError: string | null;
+  quantityError: string | null;
+  reasonError: string | null;
+  confirmError: string | null;
+  firstErrorTitle: string | null;
+  firstErrorDescription?: string;
+}
+
+/**
+ * Pure form-level validation for the stock adjustment modal so inline hints,
+ * negative-stock guards, and submit error messages share one source of truth.
+ */
+export function validateStockAdjustmentInput(params: {
+  hasVariant: boolean;
+  adjustmentAction: StockAdjustmentActionInput;
+  quantityRaw: string;
+  currentSellable: number;
+  currentDefective: number;
+  reason: string;
+  confirmAdjustment: boolean;
+}): StockAdjustmentFormValidationResult {
+  const trimmedQty = params.quantityRaw.trim();
+  const rawNum = trimmedQty === "" ? Number.NaN : Number(trimmedQty);
+  const parsedQuantity =
+    Number.isFinite(rawNum) && rawNum > 0 ? Math.trunc(rawNum) : 0;
+
+  let nextSellable = params.currentSellable;
+  let nextDefective = params.currentDefective;
+
+  if (parsedQuantity > 0) {
+    switch (params.adjustmentAction) {
+      case "INCREASE_SELLABLE":
+        nextSellable = params.currentSellable + parsedQuantity;
+        break;
+      case "DECREASE_SELLABLE":
+        nextSellable = params.currentSellable - parsedQuantity;
+        break;
+      case "MARK_DAMAGED":
+        nextSellable = params.currentSellable - parsedQuantity;
+        nextDefective = params.currentDefective + parsedQuantity;
+        break;
+      case "WRITE_OFF_DEFECTIVE":
+        nextDefective = params.currentDefective - parsedQuantity;
+        break;
+      case "RESTORE_DEFECTIVE":
+        nextDefective = params.currentDefective - parsedQuantity;
+        nextSellable = params.currentSellable + parsedQuantity;
+        break;
+    }
+  }
+
+  const wouldGoNegative = nextSellable < 0 || nextDefective < 0;
+  const variantError = params.hasVariant ? null : "Select a shirt size variant";
+
+  let quantityError: string | null = null;
+  if (
+    trimmedQty === "" ||
+    !Number.isFinite(rawNum) ||
+    Math.trunc(rawNum) <= 0
+  ) {
+    quantityError = "Enter a quantity of at least 1 piece.";
+  } else if (!Number.isInteger(rawNum)) {
+    quantityError = "Quantity must be a whole number of shirts.";
+  } else if (parsedQuantity > 1000000) {
+    quantityError = "Quantity cannot exceed 1,000,000 pieces.";
+  } else if (nextSellable < 0) {
+    quantityError = `Cannot reduce ${parsedQuantity} pcs — only ${params.currentSellable} sellable pcs in stock.`;
+  } else if (nextDefective < 0) {
+    quantityError = `Cannot adjust ${parsedQuantity} pcs — only ${params.currentDefective} defective pcs in stock.`;
+  }
+
+  const reasonLength = params.reason.trim().length;
+  let reasonError: string | null = null;
+  if (reasonLength < 5) {
+    reasonError = `Enter an adjustment reason (${reasonLength}/5 minimum characters).`;
+  } else if (reasonLength > 300) {
+    reasonError = "Adjustment reason cannot exceed 300 characters.";
+  }
+
+  const confirmError = params.confirmAdjustment
+    ? null
+    : "Tick to confirm this adjustment";
+
+  let firstErrorTitle: string | null = null;
+  let firstErrorDescription: string | undefined;
+
+  if (variantError) {
+    firstErrorTitle = variantError;
+  } else if (quantityError) {
+    if (wouldGoNegative) {
+      firstErrorTitle = "Negative stock not permitted";
+      firstErrorDescription = quantityError;
+    } else {
+      firstErrorTitle = quantityError;
+    }
+  } else if (reasonError) {
+    firstErrorTitle = reasonError;
+  } else if (confirmError) {
+    firstErrorTitle = "Confirmation required";
+    firstErrorDescription = confirmError;
+  }
+
+  return {
+    valid: !variantError && !quantityError && !reasonError && !confirmError,
+    parsedQuantity,
+    nextSellable,
+    nextDefective,
+    wouldGoNegative,
+    reasonLength,
+    variantError,
+    quantityError,
+    reasonError,
+    confirmError,
+    firstErrorTitle,
+    firstErrorDescription,
+  };
+}
+
 export const variantMinStockUpdateSchema = z.object({
   minStockLevel: z
     .number()

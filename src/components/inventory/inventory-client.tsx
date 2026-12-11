@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   ArrowRight,
@@ -32,11 +33,13 @@ import { StatusBadge } from "@/components/shared/status-badge";
 import { EmptyState } from "@/components/shared/empty-state";
 import { StockAdjustmentDialog } from "@/components/inventory/stock-adjustment-dialog";
 import { MinStockDialog } from "@/components/inventory/min-stock-dialog";
+import { useToast } from "@/components/ui/toast";
 import type {
   FinishedAdjustmentAction,
   FinishedMovementDTO,
   FinishedMovementSummaryDTO,
   InventoryOverviewResponseDTO,
+  InventoryProductDTO,
   InventoryVariantDTO,
 } from "@/services/inventory.service";
 
@@ -57,12 +60,17 @@ export function InventoryClient({
   canViewCost,
   initialTab = "products",
 }: InventoryClientProps) {
+  const router = useRouter();
+  const { toast } = useToast();
   const validTabs = ["products", "low-stock", "defective", "movements"];
   const [activeTab, setActiveTab] = useState(
     validTabs.includes(initialTab) ? initialTab : "products"
   );
 
   const [data, setData] = useState<InventoryOverviewResponseDTO>(initialData);
+  const [catalogProducts, setCatalogProducts] = useState<InventoryProductDTO[]>(
+    initialData.products
+  );
   const [movements, setMovements] =
     useState<FinishedMovementDTO[]>(initialMovements);
   const [movementSummary, setMovementSummary] =
@@ -96,64 +104,139 @@ export function InventoryClient({
   const [minDialogOpen, setMinDialogOpen] = useState(false);
   const [minVariant, setMinVariant] = useState<InventoryVariantDTO | null>(null);
 
-  const fetchInventory = useCallback(async () => {
-    setLoadingStock(true);
-    try {
-      const sp = new URLSearchParams();
-      if (search.trim()) sp.set("search", search.trim());
-      if (styleFilter !== "ALL") sp.set("productStyleId", styleFilter);
-      if (colorFilter !== "ALL") sp.set("color", colorFilter);
-      if (sizeFilter !== "ALL") sp.set("size", sizeFilter);
-      if (statusFilter !== "ALL") sp.set("stockStatus", statusFilter);
+  const fetchCatalogProducts = useCallback(
+    async (fromAdjustment = false) => {
+      try {
+        const res = await fetch("/api/inventory", { cache: "no-store" });
+        if (!res.ok) {
+          toast({
+            variant: "error",
+            title: fromAdjustment
+              ? "Stock saved, but the list failed to refresh. Please reload."
+              : "Failed to load product catalog for stock adjustments",
+            description: "Please try reloading the page.",
+          });
+          return;
+        }
+        const json = (await res.json()) as InventoryOverviewResponseDTO;
+        setCatalogProducts(json.products);
+      } catch {
+        toast({
+          variant: "error",
+          title: fromAdjustment
+            ? "Stock saved, but the list failed to refresh. Please reload."
+            : "Network error while loading product catalog",
+          description: "Please try reloading the page.",
+        });
+      }
+    },
+    [toast]
+  );
 
-      const res = await fetch(`/api/inventory?${sp.toString()}`, {
-        cache: "no-store",
-      });
-      if (res.ok) {
+  const fetchInventory = useCallback(
+    async (fromAdjustment = false) => {
+      setLoadingStock(true);
+      try {
+        const sp = new URLSearchParams();
+        if (search.trim()) sp.set("search", search.trim());
+        if (styleFilter !== "ALL") sp.set("productStyleId", styleFilter);
+        if (colorFilter !== "ALL") sp.set("color", colorFilter);
+        if (sizeFilter !== "ALL") sp.set("size", sizeFilter);
+        if (statusFilter !== "ALL") sp.set("stockStatus", statusFilter);
+
+        const res = await fetch(`/api/inventory?${sp.toString()}`, {
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          toast({
+            variant: "error",
+            title: fromAdjustment
+              ? "Stock saved, but the list failed to refresh. Please reload."
+              : "Failed to load inventory list",
+            description: "Please reload the page to see updated stock.",
+          });
+          return;
+        }
         const json = (await res.json()) as InventoryOverviewResponseDTO;
         setData(json);
+      } catch {
+        toast({
+          variant: "error",
+          title: fromAdjustment
+            ? "Stock saved, but the list failed to refresh. Please reload."
+            : "Network error while loading inventory",
+          description: "Please reload the page to see updated stock.",
+        });
+      } finally {
+        setLoadingStock(false);
       }
-    } finally {
-      setLoadingStock(false);
-    }
-  }, [search, styleFilter, colorFilter, sizeFilter, statusFilter]);
+    },
+    [search, styleFilter, colorFilter, sizeFilter, statusFilter, toast]
+  );
 
-  const fetchMovements = useCallback(async () => {
-    setLoadingMv(true);
-    try {
-      const sp = new URLSearchParams();
-      if (mvTypeFilter !== "ALL") sp.set("movementType", mvTypeFilter);
-      if (mvBucketFilter !== "ALL") sp.set("stockBucket", mvBucketFilter);
-      if (mvStyleFilter !== "ALL") sp.set("productStyleId", mvStyleFilter);
-      if (mvSizeFilter !== "ALL") sp.set("size", mvSizeFilter);
-      if (mvSearch.trim()) sp.set("search", mvSearch.trim());
-      if (mvFrom) sp.set("from", mvFrom);
-      if (mvTo) sp.set("to", mvTo);
-      sp.set("limit", "150");
+  const fetchMovements = useCallback(
+    async (fromAdjustment = false) => {
+      setLoadingMv(true);
+      try {
+        const sp = new URLSearchParams();
+        if (mvTypeFilter !== "ALL") sp.set("movementType", mvTypeFilter);
+        if (mvBucketFilter !== "ALL") sp.set("stockBucket", mvBucketFilter);
+        if (mvStyleFilter !== "ALL") sp.set("productStyleId", mvStyleFilter);
+        if (mvSizeFilter !== "ALL") sp.set("size", mvSizeFilter);
+        if (mvSearch.trim()) sp.set("search", mvSearch.trim());
+        if (mvFrom) sp.set("from", mvFrom);
+        if (mvTo) sp.set("to", mvTo);
+        sp.set("limit", "150");
 
-      const res = await fetch(`/api/inventory/movements?${sp.toString()}`, {
-        cache: "no-store",
-      });
-      if (res.ok) {
+        const res = await fetch(`/api/inventory/movements?${sp.toString()}`, {
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          toast({
+            variant: "error",
+            title: fromAdjustment
+              ? "Stock saved, but the list failed to refresh. Please reload."
+              : "Failed to load stock movements",
+            description: "Please reload the page to see recent movements.",
+          });
+          return;
+        }
         const json = (await res.json()) as {
           movements: FinishedMovementDTO[];
           summary: FinishedMovementSummaryDTO;
         };
         setMovements(json.movements);
         setMovementSummary(json.summary);
+      } catch {
+        toast({
+          variant: "error",
+          title: fromAdjustment
+            ? "Stock saved, but the list failed to refresh. Please reload."
+            : "Network error while loading stock movements",
+          description: "Please reload the page to see recent movements.",
+        });
+      } finally {
+        setLoadingMv(false);
       }
-    } finally {
-      setLoadingMv(false);
-    }
-  }, [
-    mvTypeFilter,
-    mvBucketFilter,
-    mvStyleFilter,
-    mvSizeFilter,
-    mvSearch,
-    mvFrom,
-    mvTo,
-  ]);
+    },
+    [
+      mvTypeFilter,
+      mvBucketFilter,
+      mvStyleFilter,
+      mvSizeFilter,
+      mvSearch,
+      mvFrom,
+      mvTo,
+      toast,
+    ]
+  );
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      void fetchCatalogProducts();
+    }, 0);
+    return () => clearTimeout(t);
+  }, [fetchCatalogProducts]);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -184,8 +267,10 @@ export function InventoryClient({
   }
 
   function handleMutationSuccess() {
-    void fetchInventory();
-    void fetchMovements();
+    router.refresh();
+    void fetchInventory(true);
+    void fetchMovements(true);
+    void fetchCatalogProducts(true);
   }
 
   function clearStockFilters() {
@@ -220,7 +305,7 @@ export function InventoryClient({
               <Button
                 size="sm"
                 onClick={() => openAdjustment(null, "INCREASE_SELLABLE")}
-                disabled={products.length === 0}
+                disabled={catalogProducts.length === 0}
               >
                 <SlidersHorizontal className="h-4 w-4" />
                 Adjust Stock
@@ -1535,7 +1620,7 @@ export function InventoryClient({
       <StockAdjustmentDialog
         open={adjustOpen}
         onOpenChange={setAdjustOpen}
-        products={products}
+        products={catalogProducts}
         preselectedVariant={adjustVariant}
         preselectedAction={adjustAction}
         onSuccess={handleMutationSuccess}

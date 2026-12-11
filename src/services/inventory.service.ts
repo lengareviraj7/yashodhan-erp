@@ -12,6 +12,7 @@ import { ProductVariant } from "@/models/ProductVariant";
 import { SizeSet } from "@/models/SizeSet";
 import { StockMovement } from "@/models/StockMovement";
 import { ProductionReceipt } from "@/models/ProductionReceipt";
+import { getNextSequence } from "@/models/InvoiceCounter";
 import { getShopSettings } from "@/models/ShopSettings";
 import { recordAuditLog } from "@/models/AuditLog";
 
@@ -888,6 +889,7 @@ export async function adjustFinishedGoodsStock(params: {
     );
     if (!res) throw new ApiError(404, "Product variant not found");
     updatedVariant = res;
+    const refNo = await getNextSequence("STOCK_ADJUSTMENT", "ADJ", session, 4);
 
     await StockMovement.create(
       [
@@ -906,7 +908,7 @@ export async function adjustFinishedGoodsStock(params: {
           unitCostPaise: res.costPricePaise || 0,
           totalValuePaise: qty * (res.costPricePaise || 0),
           referenceType: "STOCK_ADJUSTMENT",
-          referenceNumber: `ADJ-${Date.now().toString().slice(-6)}`,
+          referenceNumber: refNo,
           notes: `Stock added manually: ${cleanReason}`,
           createdBy: actorId,
           createdByName: actor.name,
@@ -931,6 +933,7 @@ export async function adjustFinishedGoodsStock(params: {
       );
     }
     updatedVariant = res;
+    const refNo = await getNextSequence("STOCK_ADJUSTMENT", "ADJ", session, 4);
 
     await StockMovement.create(
       [
@@ -949,7 +952,7 @@ export async function adjustFinishedGoodsStock(params: {
           unitCostPaise: res.costPricePaise || 0,
           totalValuePaise: -qty * (res.costPricePaise || 0),
           referenceType: "STOCK_ADJUSTMENT",
-          referenceNumber: `ADJ-${Date.now().toString().slice(-6)}`,
+          referenceNumber: refNo,
           notes: `Stock deducted manually: ${cleanReason}`,
           createdBy: actorId,
           createdByName: actor.name,
@@ -977,7 +980,12 @@ export async function adjustFinishedGoodsStock(params: {
       );
     }
     updatedVariant = res;
-    const refNo = `DMG-${Date.now().toString().slice(-6)}`;
+    const refNo = await getNextSequence(
+      "STOCK_ADJUSTMENT_DAMAGED",
+      "DMG",
+      session,
+      4
+    );
 
     await StockMovement.create(
       [
@@ -1046,6 +1054,12 @@ export async function adjustFinishedGoodsStock(params: {
       );
     }
     updatedVariant = res;
+    const refNo = await getNextSequence(
+      "STOCK_ADJUSTMENT_WRITEOFF",
+      "WOF",
+      session,
+      4
+    );
 
     await StockMovement.create(
       [
@@ -1064,7 +1078,7 @@ export async function adjustFinishedGoodsStock(params: {
           unitCostPaise: 0,
           totalValuePaise: 0,
           referenceType: "STOCK_ADJUSTMENT",
-          referenceNumber: `WOF-${Date.now().toString().slice(-6)}`,
+          referenceNumber: refNo,
           notes: `Defective write-off / scrap: ${cleanReason}`,
           createdBy: actorId,
           createdByName: actor.name,
@@ -1092,7 +1106,12 @@ export async function adjustFinishedGoodsStock(params: {
       );
     }
     updatedVariant = res;
-    const refNo = `RST-${Date.now().toString().slice(-6)}`;
+    const refNo = await getNextSequence(
+      "STOCK_ADJUSTMENT_RESTORE",
+      "RST",
+      session,
+      4
+    );
 
     await StockMovement.create(
       [

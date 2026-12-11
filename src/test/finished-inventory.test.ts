@@ -23,6 +23,7 @@ import { ProductVariant } from "@/models/ProductVariant";
 import { SizeSet } from "@/models/SizeSet";
 import { StockMovement } from "@/models/StockMovement";
 import { AuditLog } from "@/models/AuditLog";
+import { validateStockAdjustmentInput } from "@/lib/validation/phase2";
 import { calculateColourSetInventoryBreakdown } from "@/lib/domain/product-pricing";
 import { GET as inventoryGet } from "@/app/api/inventory/route";
 import { GET as inventoryProductGet } from "@/app/api/inventory/[id]/route";
@@ -580,5 +581,162 @@ describe("Milestone 7 — Finished Goods Inventory Management", () => {
       })
     );
     expect(acctAdjustRes.status).toBe(403);
+  });
+
+  it("validates stock adjustment modal inputs cleanly with inline messages and current stock context", () => {
+    // 1. Empty and zero quantities
+    const emptyQty = validateStockAdjustmentInput({
+      hasVariant: true,
+      adjustmentAction: "INCREASE_SELLABLE",
+      quantityRaw: "",
+      currentSellable: 5,
+      currentDefective: 2,
+      reason: "Physical count check",
+      confirmAdjustment: true,
+    });
+    expect(emptyQty.valid).toBe(false);
+    expect(emptyQty.quantityError).toContain("at least 1 piece");
+
+    const zeroQty = validateStockAdjustmentInput({
+      hasVariant: true,
+      adjustmentAction: "INCREASE_SELLABLE",
+      quantityRaw: "0",
+      currentSellable: 5,
+      currentDefective: 2,
+      reason: "Physical count check",
+      confirmAdjustment: true,
+    });
+    expect(zeroQty.valid).toBe(false);
+    expect(zeroQty.quantityError).toContain("at least 1 piece");
+
+    // 2. Negative sellable guard includes current sellable stock
+    const negSellable = validateStockAdjustmentInput({
+      hasVariant: true,
+      adjustmentAction: "DECREASE_SELLABLE",
+      quantityRaw: "8",
+      currentSellable: 5,
+      currentDefective: 2,
+      reason: "Shrinkage write-down",
+      confirmAdjustment: true,
+    });
+    expect(negSellable.valid).toBe(false);
+    expect(negSellable.wouldGoNegative).toBe(true);
+    expect(negSellable.quantityError).toContain("5 sellable pcs");
+    expect(negSellable.firstErrorTitle).toBe("Negative stock not permitted");
+
+    // 3. Negative defective guard includes current defective stock
+    const negDefective = validateStockAdjustmentInput({
+      hasVariant: true,
+      adjustmentAction: "RESTORE_DEFECTIVE",
+      quantityRaw: "4",
+      currentSellable: 5,
+      currentDefective: 2,
+      reason: "Re-ironed repaired pieces",
+      confirmAdjustment: true,
+    });
+    expect(negDefective.valid).toBe(false);
+    expect(negDefective.wouldGoNegative).toBe(true);
+    expect(negDefective.quantityError).toContain("2 defective pcs");
+
+    // 4. Reason helper length & threshold transition (3/5 -> 5+)
+    const shortReason = validateStockAdjustmentInput({
+      hasVariant: true,
+      adjustmentAction: "INCREASE_SELLABLE",
+      quantityRaw: "2",
+      currentSellable: 5,
+      currentDefective: 2,
+      reason: "abc",
+      confirmAdjustment: true,
+    });
+    expect(shortReason.valid).toBe(false);
+    expect(shortReason.reasonLength).toBe(3);
+    expect(shortReason.reasonError).toContain("3/5 minimum characters");
+
+    const validReason = validateStockAdjustmentInput({
+      hasVariant: true,
+      adjustmentAction: "INCREASE_SELLABLE",
+      quantityRaw: "2",
+      currentSellable: 5,
+      currentDefective: 2,
+      reason: "abcde",
+      confirmAdjustment: true,
+    });
+    expect(validReason.valid).toBe(true);
+    expect(validReason.reasonLength).toBe(5);
+    expect(validReason.reasonError).toBeNull();
+
+    // 5. Confirmation checkbox hint when unticked
+    const unticked = validateStockAdjustmentInput({
+      hasVariant: true,
+      adjustmentAction: "WRITE_OFF_DEFECTIVE",
+      quantityRaw: "1",
+      currentSellable: 5,
+      currentDefective: 2,
+      reason: "Permanent fabric damage",
+      confirmAdjustment: false,
+    });
+    expect(unticked.valid).toBe(false);
+    expect(unticked.confirmError).toBe("Tick to confirm this adjustment");
+    expect(unticked.firstErrorTitle).toBe("Confirmation required");
+  });
+
+  it("assigns unique sequential referenceNumbers across rapid stock adjustments without timestamp collisions", async () => {
+    const ctx = await seedInventoryTestContext();
+    setSessionForUser(ctx.admin);
+    const variantId = ctx.blackVariants[0]._id.toString();
+
+    for (let i = 0; i < 4; i += 1) {
+      const res = await inventoryAdjustPost(
+        new Request("http://localhost/api/inventory/adjust", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            productVariantId: variantId,
+            adjustmentAction: i % 2 === 0 ? "INCREASE_SELLABLE" : "DECREASE_SELLABLE",
+            quantity: 1,
+            reason: `Rapid sequence check #${i + 1}`,
+            confirmAdjustment: true,
+          }),
+        })
+      );
+      expect(res.status).toBe(200);
+    }
+
+    const dmgRes = await inventoryAdjustPost(
+      new Request("http://localhost/api/inventory/adjust", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          productVariantId: variantId,
+          adjustmentAction: "MARK_DAMAGED",
+          quantity: 1,
+          reason: "Unique DMG sequence test",
+          confirmAdjustment: true,
+        }),
+      })
+    );
+    expect(dmgRes.status).toBe(200);
+
+    const movements = await StockMovement.find({
+      productVariantId: ctx.blackVariants[0]._id,
+      referenceType: "STOCK_ADJUSTMENT",
+    })
+      .sort({ createdAt: 1, _id: 1 })
+      .lean();
+
+    const sellableRefs = movements
+      .filter((m) => m.referenceNumber?.startsWith("ADJ-"))
+      .map((m) => m.referenceNumber as string);
+    expect(sellableRefs).toHaveLength(4);
+    expect(new Set(sellableRefs).size).toBe(4);
+    for (const ref of sellableRefs) {
+      expect(ref).toMatch(/^ADJ-\d{4}-\d{4,}$/);
+    }
+
+    const dmgRefs = movements
+      .filter((m) => m.referenceNumber?.startsWith("DMG-"))
+      .map((m) => m.referenceNumber as string);
+    expect(dmgRefs.length).toBeGreaterThanOrEqual(2);
+    expect(dmgRefs[0]).toMatch(/^DMG-\d{4}-\d{4,}$/);
   });
 });

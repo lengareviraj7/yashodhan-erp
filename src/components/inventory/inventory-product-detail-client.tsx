@@ -2,6 +2,7 @@
 
 import React, { useCallback, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   BellRing,
@@ -23,6 +24,7 @@ import { StatusBadge } from "@/components/shared/status-badge";
 import { EmptyState } from "@/components/shared/empty-state";
 import { StockAdjustmentDialog } from "@/components/inventory/stock-adjustment-dialog";
 import { MinStockDialog } from "@/components/inventory/min-stock-dialog";
+import { useToast } from "@/components/ui/toast";
 import type {
   FinishedAdjustmentAction,
   FinishedMovementDTO,
@@ -46,6 +48,8 @@ export function InventoryProductDetailClient({
   canAdjust,
   canViewCost,
 }: InventoryProductDetailClientProps) {
+  const router = useRouter();
+  const { toast } = useToast();
   const [product, setProduct] = useState<InventoryProductDTO>(initialProduct);
   const [movements, setMovements] =
     useState<FinishedMovementDTO[]>(initialMovements);
@@ -62,13 +66,23 @@ export function InventoryProductDetailClient({
   const [minDialogOpen, setMinDialogOpen] = useState(false);
   const [minVariant, setMinVariant] = useState<InventoryVariantDTO | null>(null);
 
-  const reloadProduct = useCallback(async () => {
-    setRefreshing(true);
-    try {
-      const res = await fetch(`/api/inventory/${product._id}`, {
-        cache: "no-store",
-      });
-      if (res.ok) {
+  const reloadProduct = useCallback(
+    async (fromAdjustment = false) => {
+      setRefreshing(true);
+      try {
+        const res = await fetch(`/api/inventory/${product._id}`, {
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          toast({
+            variant: "error",
+            title: fromAdjustment
+              ? "Stock saved, but the list failed to refresh. Please reload."
+              : "Failed to refresh product inventory",
+            description: "Please reload the page to see the latest stock.",
+          });
+          return;
+        }
         const json = (await res.json()) as {
           product: InventoryProductDTO;
           movements: FinishedMovementDTO[];
@@ -77,11 +91,25 @@ export function InventoryProductDetailClient({
         setProduct(json.product);
         setMovements(json.movements);
         setMovementSummary(json.movementSummary);
+      } catch {
+        toast({
+          variant: "error",
+          title: fromAdjustment
+            ? "Stock saved, but the list failed to refresh. Please reload."
+            : "Network error while refreshing product inventory",
+          description: "Please reload the page to see the latest stock.",
+        });
+      } finally {
+        setRefreshing(false);
       }
-    } finally {
-      setRefreshing(false);
-    }
-  }, [product._id]);
+    },
+    [product._id, toast]
+  );
+
+  function handleMutationSuccess() {
+    router.refresh();
+    void reloadProduct(true);
+  }
 
   function openAdjustment(
     variant: InventoryVariantDTO | null,
@@ -701,14 +729,14 @@ export function InventoryProductDetailClient({
         products={[product]}
         preselectedVariant={adjustVariant}
         preselectedAction={adjustAction}
-        onSuccess={() => void reloadProduct()}
+        onSuccess={handleMutationSuccess}
       />
 
       <MinStockDialog
         open={minDialogOpen}
         onOpenChange={setMinDialogOpen}
         variant={minVariant}
-        onSuccess={() => void reloadProduct()}
+        onSuccess={handleMutationSuccess}
       />
     </div>
   );
