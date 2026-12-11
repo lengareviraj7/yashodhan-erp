@@ -176,6 +176,7 @@ export interface SalesInvoiceDTO {
   customerStateCode?: string;
   invoiceDate: string;
   dueDate: string | null;
+  place: string;
   isInterState: boolean;
   gstEnabled: boolean;
   taxMode: ShopTaxMode;
@@ -193,6 +194,7 @@ export interface SalesInvoiceDTO {
     totalPieces: number;
     setRatePaise: number;
     grossAmountPaise: number;
+    lineDiscountPaise: number;
     discountPaise: number;
     gstRate: number;
     taxableAmountPaise: number;
@@ -223,6 +225,7 @@ export interface SalesInvoiceDTO {
     ratePerPiecePaise: number;
     costPerPiecePaise?: number;
     grossAmountPaise: number;
+    lineDiscountPaise: number;
     discountPaise: number;
     gstRate: number;
     taxableAmountPaise: number;
@@ -235,6 +238,8 @@ export interface SalesInvoiceDTO {
   totalPieces: number;
   grossAmountPaise: number;
   subtotalTaxablePaise: number;
+  lineDiscountTotalPaise: number;
+  billDiscountPaise: number;
   discountPaise: number;
   cgstPaise: number;
   sgstPaise: number;
@@ -253,6 +258,7 @@ export interface SalesInvoiceDTO {
   paymentStatus: SalesPaymentStatus;
   status: SalesInvoiceStatus;
   notes: string;
+  receivedBy: string;
   createdByName: string;
   createdAt: string;
 }
@@ -292,7 +298,7 @@ export function serializeBillingShopHeader(
     taxCategories: settings.taxCategories ?? [],
     taxMode: settings.taxMode ?? "EXCLUSIVE",
     roundOffEnabled: settings.roundOffEnabled ?? true,
-    defaultPrintFormat: settings.defaultPrintFormat ?? "A5",
+    defaultPrintFormat: settings.defaultPrintFormat ?? "CLASSIC",
     invoiceShowSizeBreakdown: settings.invoiceShowSizeBreakdown ?? true,
     invoiceShowBankDetails: settings.invoiceShowBankDetails ?? true,
     currency: settings.currency ?? "INR",
@@ -366,6 +372,7 @@ export function serializeSalesInvoice(
     ...(resolvedStateCode ? { customerStateCode: resolvedStateCode } : {}),
     invoiceDate: inv.invoiceDate.toISOString(),
     dueDate: inv.dueDate ? inv.dueDate.toISOString() : null,
+    place: inv.place || inv.customerCity || inv.customerVillage || "",
     isInterState: Boolean(inv.isInterState),
     gstEnabled: inv.gstEnabled ?? true,
     taxMode: inv.taxMode ?? "EXCLUSIVE",
@@ -383,6 +390,7 @@ export function serializeSalesInvoice(
       totalPieces: s.totalPieces,
       setRatePaise: s.setRatePaise,
       grossAmountPaise: s.grossAmountPaise || s.setRatePaise * s.setCount,
+      lineDiscountPaise: s.lineDiscountPaise ?? s.discountPaise ?? 0,
       discountPaise: s.discountPaise || 0,
       gstRate: s.gstRate,
       taxableAmountPaise: s.taxableAmountPaise,
@@ -420,6 +428,7 @@ export function serializeSalesInvoice(
         ratePerPiecePaise: l.ratePerPiecePaise,
         grossAmountPaise:
           l.grossAmountPaise || l.ratePerPiecePaise * l.quantity,
+        lineDiscountPaise: l.lineDiscountPaise ?? l.discountPaise ?? 0,
         discountPaise: l.discountPaise || 0,
         gstRate: l.gstRate,
         taxableAmountPaise: l.taxableAmountPaise,
@@ -437,6 +446,12 @@ export function serializeSalesInvoice(
     totalPieces: inv.totalPieces,
     grossAmountPaise: inv.grossAmountPaise || computedGrossFallback,
     subtotalTaxablePaise: inv.subtotalTaxablePaise,
+    lineDiscountTotalPaise:
+      inv.lineDiscountTotalPaise ??
+      (inv.billDiscountPaise !== undefined
+        ? Math.max(0, (inv.discountPaise || 0) - inv.billDiscountPaise)
+        : inv.discountPaise || 0),
+    billDiscountPaise: inv.billDiscountPaise ?? 0,
     discountPaise: inv.discountPaise || 0,
     cgstPaise: inv.cgstPaise,
     sgstPaise: inv.sgstPaise,
@@ -458,6 +473,7 @@ export function serializeSalesInvoice(
     paymentStatus: inv.paymentStatus,
     status: inv.status,
     notes: inv.notes || "",
+    receivedBy: inv.receivedBy || "",
     createdByName: inv.createdByName,
     createdAt: inv.createdAt.toISOString(),
   };
@@ -946,6 +962,11 @@ export interface CreateWholesaleInvoiceInput {
   customerId: string;
   invoiceDate: string;
   dueDate?: string;
+  place?: string;
+  customerName?: string;
+  customerAddress?: string;
+  customerPhone?: string;
+  customerGstin?: string;
   isInterState?: boolean;
   sizeSetLines: Array<{
     sizeSetId: string;
@@ -968,6 +989,7 @@ export interface CreateWholesaleInvoiceInput {
   amountReceived: number;
   referenceNo?: string;
   notes?: string;
+  receivedBy?: string;
   idempotencyKey?: string;
 }
 
@@ -1470,6 +1492,26 @@ export async function createWholesaleInvoice(params: {
 
   const referenceNo = (input.referenceNo ?? "").trim();
   const notes = (input.notes ?? "").trim();
+  const receivedBy = (input.receivedBy ?? "").trim();
+  const resolvedCustomerName =
+    (input.customerName ?? "").trim() || customer.shopName;
+  const resolvedCustomerPhone =
+    (input.customerPhone ?? "").trim() || customer.phone || "";
+  const resolvedCustomerGstin =
+    input.customerGstin !== undefined
+      ? input.customerGstin.trim().toUpperCase()
+      : customer.gstin || "";
+  const resolvedCustomerAddress =
+    input.customerAddress !== undefined
+      ? input.customerAddress.trim()
+      : customer.address || "";
+  const resolvedPlace =
+    (input.place ?? "").trim() ||
+    customer.village ||
+    customer.city ||
+    settings.city ||
+    settings.village ||
+    "";
 
   const hsnByStyleId = new Map<string, string>();
   for (const [sid, st] of styleCache.entries()) {
@@ -1483,14 +1525,14 @@ export async function createWholesaleInvoice(params: {
         invoiceNumber,
         customerId: customer._id,
         customerCode: customer.customerCode || "",
-        customerName: customer.shopName,
+        customerName: resolvedCustomerName,
         customerOwnerName: customer.ownerName || "",
-        customerPhone: customer.phone || "",
-        customerGstin: customer.gstin || "",
+        customerPhone: resolvedCustomerPhone,
+        customerGstin: resolvedCustomerGstin,
         customerVillage: customer.village || "",
         customerCity: customer.city || customer.village || "",
         customerDistrict: customer.district || "",
-        customerAddress: customer.address || "",
+        customerAddress: resolvedCustomerAddress,
         customerState: customer.state || "",
         customerStateCode: customer.stateCode || "",
         sellerSnapshot: {
@@ -1517,6 +1559,7 @@ export async function createWholesaleInvoice(params: {
         },
         invoiceDate,
         dueDate,
+        place: resolvedPlace,
         isInterState,
         gstEnabled,
         taxMode,
@@ -1534,6 +1577,7 @@ export async function createWholesaleInvoice(params: {
           totalPieces: sl.totalPieces,
           setRatePaise: sl.setRatePaise,
           grossAmountPaise: sl.grossAmountPaise,
+          lineDiscountPaise: sl.lineDiscountPaise,
           discountPaise: sl.discountPaise,
           gstRate: sl.gstRate,
           taxableAmountPaise: sl.taxableAmountPaise,
@@ -1564,6 +1608,7 @@ export async function createWholesaleInvoice(params: {
           ratePerPiecePaise: ll.ratePerPiecePaise,
           costPerPiecePaise: ll.costPerPiecePaise,
           grossAmountPaise: ll.grossAmountPaise,
+          lineDiscountPaise: ll.lineDiscountPaise,
           discountPaise: ll.discountPaise,
           gstRate: ll.gstRate,
           taxableAmountPaise: ll.taxableAmountPaise,
@@ -1575,6 +1620,8 @@ export async function createWholesaleInvoice(params: {
         totalPieces: computed.totalPieces,
         grossAmountPaise: computed.grossAmountPaise,
         subtotalTaxablePaise: computed.subtotalTaxablePaise,
+        lineDiscountTotalPaise: computed.lineDiscountTotalPaise,
+        billDiscountPaise: computed.billDiscountPaise,
         discountPaise: computed.discountPaise,
         cgstPaise: computed.cgstPaise,
         sgstPaise: computed.sgstPaise,
@@ -1592,6 +1639,7 @@ export async function createWholesaleInvoice(params: {
         paymentStatus,
         status: "ISSUED",
         notes,
+        receivedBy,
         createdBy: actorId,
         createdByName: actor.name,
       },

@@ -62,6 +62,7 @@ export interface ISalesInvoiceSetLine {
   totalPieces: number;
   setRatePaise: number;
   grossAmountPaise?: number;
+  lineDiscountPaise?: number;
   discountPaise?: number;
   gstRate: number;
   taxableAmountPaise: number;
@@ -85,6 +86,7 @@ export interface ISalesInvoiceLooseLine {
   ratePerPiecePaise: number;
   costPerPiecePaise: number;
   grossAmountPaise?: number;
+  lineDiscountPaise?: number;
   discountPaise?: number;
   gstRate: number;
   taxableAmountPaise: number;
@@ -112,6 +114,7 @@ export interface ISalesInvoice {
   sellerSnapshot?: ISalesInvoiceSellerSnapshot;
   invoiceDate: Date;
   dueDate?: Date;
+  place?: string;
   isInterState: boolean;
   gstEnabled?: boolean;
   taxMode?: "EXCLUSIVE" | "INCLUSIVE";
@@ -120,6 +123,8 @@ export interface ISalesInvoice {
   totalPieces: number;
   grossAmountPaise?: number;
   subtotalTaxablePaise: number;
+  lineDiscountTotalPaise?: number;
+  billDiscountPaise?: number;
   discountPaise: number;
   cgstPaise: number;
   sgstPaise: number;
@@ -138,6 +143,7 @@ export interface ISalesInvoice {
   paymentStatus: SalesPaymentStatus;
   status: SalesInvoiceStatus;
   notes: string;
+  receivedBy?: string;
   cancelledAt?: Date;
   cancelledBy?: Types.ObjectId;
   cancelReason?: string;
@@ -209,6 +215,12 @@ const SalesInvoiceSetLineSchema = new Schema<ISalesInvoiceSetLine>(
       default: 0,
       validate: nonNegativeIntValidator,
     },
+    lineDiscountPaise: {
+      type: Number,
+      min: 0,
+      default: 0,
+      validate: nonNegativeIntValidator,
+    },
     discountPaise: {
       type: Number,
       min: 0,
@@ -268,6 +280,12 @@ const SalesInvoiceLooseLineSchema = new Schema<ISalesInvoiceLooseLine>(
       validate: nonNegativeIntValidator,
     },
     grossAmountPaise: {
+      type: Number,
+      min: 0,
+      default: 0,
+      validate: nonNegativeIntValidator,
+    },
+    lineDiscountPaise: {
       type: Number,
       min: 0,
       default: 0,
@@ -354,6 +372,7 @@ const SalesInvoiceSchema = new Schema<ISalesInvoice>(
     sellerSnapshot: { type: SalesInvoiceSellerSnapshotSchema },
     invoiceDate: { type: Date, required: true, index: true },
     dueDate: { type: Date, index: true },
+    place: { type: String, trim: true, default: "", maxlength: 120 },
     isInterState: { type: Boolean, default: false },
     gstEnabled: { type: Boolean, default: true },
     taxMode: {
@@ -374,6 +393,18 @@ const SalesInvoiceSchema = new Schema<ISalesInvoice>(
       type: Number,
       required: true,
       min: 0,
+      validate: nonNegativeIntValidator,
+    },
+    lineDiscountTotalPaise: {
+      type: Number,
+      min: 0,
+      default: 0,
+      validate: nonNegativeIntValidator,
+    },
+    billDiscountPaise: {
+      type: Number,
+      min: 0,
+      default: 0,
       validate: nonNegativeIntValidator,
     },
     discountPaise: {
@@ -456,6 +487,7 @@ const SalesInvoiceSchema = new Schema<ISalesInvoice>(
       index: true,
     },
     notes: { type: String, trim: true, default: "" },
+    receivedBy: { type: String, trim: true, default: "", maxlength: 120 },
     cancelledAt: { type: Date },
     cancelledBy: { type: Schema.Types.ObjectId, ref: "User" },
     cancelReason: { type: String, trim: true },

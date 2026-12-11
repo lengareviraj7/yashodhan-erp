@@ -149,7 +149,7 @@ export default async function SettingsPage() {
         })),
         taxMode: settings.taxMode ?? "EXCLUSIVE",
         roundOffEnabled: settings.roundOffEnabled ?? true,
-        defaultPrintFormat: settings.defaultPrintFormat ?? "A5",
+        defaultPrintFormat: settings.defaultPrintFormat ?? "CLASSIC",
         invoiceShowSizeBreakdown: settings.invoiceShowSizeBreakdown ?? true,
         invoiceShowBankDetails: settings.invoiceShowBankDetails ?? true,
         upiId: settings.upiId ?? "",

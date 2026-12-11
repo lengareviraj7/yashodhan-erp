@@ -551,6 +551,11 @@ export const billingCreateInvoiceSchema = z
     customerId: objectIdSchema,
     invoiceDate: z.string().min(1, "Invoice date is required"),
     dueDate: z.string().trim().optional().default(""),
+    place: z.string().trim().max(120).optional().default(""),
+    customerName: z.string().trim().max(160).optional(),
+    customerAddress: z.string().trim().max(300).optional(),
+    customerPhone: z.string().trim().max(20).optional(),
+    customerGstin: optionalGstinSchema.optional(),
     isInterState: z.boolean().optional(),
     sizeSetLines: z.array(billingSetLineInputSchema).optional().default([]),
     looseLines: z.array(billingLooseLineInputSchema).optional().default([]),
@@ -560,6 +565,7 @@ export const billingCreateInvoiceSchema = z
     amountReceived: z.number().min(0).max(100000000).optional().default(0),
     referenceNo: z.string().trim().max(80).optional().default(""),
     notes: z.string().trim().max(500).optional().default(""),
+    receivedBy: z.string().trim().max(120).optional().default(""),
     idempotencyKey: z
       .string()
       .trim()

@@ -805,4 +805,96 @@ describe("Wholesale Billing / POS Module", () => {
     ).toEqual(["Black", "Blue", "Orange"]);
     expect(sizeSet._id).toBeTruthy();
   });
+
+  it("persists place, receivedBy, customer detail overrides, and separate line/bill discounts", async () => {
+    const { admin, sizeSet, variants, customer } = await seedBillingContext();
+    setSessionForUser(admin);
+
+    await settingsPut(
+      new Request("http://localhost/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          gstEnabled: true,
+          taxMode: "EXCLUSIVE",
+          roundOffEnabled: true,
+          defaultPrintFormat: "CLASSIC",
+        }),
+      })
+    );
+
+    const res = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          invoiceDate: "2026-12-11",
+          place: "Tasgaon",
+          customerName: "Patil Mens Wear (Updated)",
+          customerAddress: "Station Road, Near Bus Stand, Tasgaon",
+          customerPhone: "9822011223",
+          customerGstin: "27ABCDE1234F1Z5",
+          sizeSetLines: [
+            {
+              sizeSetId: sizeSet._id.toString(),
+              color: "Black",
+              setCount: 1,
+              discountType: "PERCENT",
+              discountValue: 10,
+            },
+          ],
+          looseLines: [
+            {
+              productVariantId: variants.M._id.toString(),
+              quantity: 2,
+              discountType: "NONE",
+              discountValue: 0,
+            },
+          ],
+          billDiscountType: "FIXED",
+          billDiscountValue: 50,
+          paymentMode: "UPI",
+          amountReceived: 2000,
+          referenceNo: "UPI-REF-901",
+          notes: "Bundle 1 — Verify sizes on delivery",
+          receivedBy: "Suresh Patil",
+        }),
+      })
+    );
+
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    const inv = body.invoice;
+
+    expect(inv.place).toBe("Tasgaon");
+    expect(inv.receivedBy).toBe("Suresh Patil");
+    expect(inv.customerName).toBe("Patil Mens Wear (Updated)");
+    expect(inv.customerAddress).toBe("Station Road, Near Bus Stand, Tasgaon");
+    expect(inv.customerPhone).toBe("9822011223");
+    expect(inv.customerGstin).toBe("27ABCDE1234F1Z5");
+
+    // Set gross: 170000, 10% line discount = 17000
+    // Loose gross: 2 * 32000 = 64000, line discount = 0
+    // Subtotal after line discount = 234000 - 17000 = 217000
+    // Bill discount = 5000 (₹50)
+    expect(inv.grossAmountPaise).toBe(234000);
+    expect(inv.lineDiscountTotalPaise).toBe(17000);
+    expect(inv.billDiscountPaise).toBe(5000);
+    expect(inv.discountPaise).toBe(22000);
+    expect(inv.sizeSetLines[0].lineDiscountPaise).toBe(17000);
+
+    const detailRes = await billingInvoiceDetailGet(
+      new NextRequest(`http://localhost/api/billing/invoices/${inv._id}`),
+      { params: Promise.resolve({ id: inv._id }) }
+    );
+    expect(detailRes.status).toBe(200);
+    const detail = await detailRes.json();
+    expect(detail.invoice.place).toBe("Tasgaon");
+    expect(detail.invoice.receivedBy).toBe("Suresh Patil");
+    expect(detail.invoice.customerAddress).toBe(
+      "Station Road, Near Bus Stand, Tasgaon"
+    );
+    expect(detail.shopSettings.defaultPrintFormat).toBe("CLASSIC");
+  });
 });

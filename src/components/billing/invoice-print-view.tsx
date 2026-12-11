@@ -256,8 +256,8 @@ export function InvoicePrintView({
       qty: string;
       rate: string;
       discPct: string;
-      total: string;
-      totalPaise: number;
+      amount: string;
+      amountPaise: number;
     }> = [];
 
     invoice.sizeSetLines.forEach((line, idx) => {
@@ -266,9 +266,11 @@ export function InvoicePrintView({
         .join(", ");
       const gstSuffix =
         invoice.gstEnabled && line.gstRate > 0 ? ` (GST ${line.gstRate}%)` : "";
+      const lineDiscPaise = line.lineDiscountPaise ?? line.discountPaise ?? 0;
+      const lineNetPaise = Math.max(0, line.grossAmountPaise - lineDiscPaise);
       const discPct =
-        line.discountPaise > 0 && line.grossAmountPaise > 0
-          ? `${((line.discountPaise * 100) / line.grossAmountPaise)
+        lineDiscPaise > 0 && line.grossAmountPaise > 0
+          ? `${((lineDiscPaise * 100) / line.grossAmountPaise)
               .toFixed(1)
               .replace(/\.0$/, "")}%`
           : "";
@@ -278,17 +280,19 @@ export function InvoicePrintView({
         qty: `${line.setCount} Set (${line.totalPieces} Pcs)`,
         rate: formatPlainINR(line.setRatePaise),
         discPct,
-        total: formatPlainINR(line.lineTotalPaise),
-        totalPaise: line.lineTotalPaise,
+        amount: formatPlainINR(lineNetPaise),
+        amountPaise: lineNetPaise,
       });
     });
 
     invoice.looseLines.forEach((line, idx) => {
       const gstSuffix =
         invoice.gstEnabled && line.gstRate > 0 ? ` (GST ${line.gstRate}%)` : "";
+      const lineDiscPaise = line.lineDiscountPaise ?? line.discountPaise ?? 0;
+      const lineNetPaise = Math.max(0, line.grossAmountPaise - lineDiscPaise);
       const discPct =
-        line.discountPaise > 0 && line.grossAmountPaise > 0
-          ? `${((line.discountPaise * 100) / line.grossAmountPaise)
+        lineDiscPaise > 0 && line.grossAmountPaise > 0
+          ? `${((lineDiscPaise * 100) / line.grossAmountPaise)
               .toFixed(1)
               .replace(/\.0$/, "")}%`
           : "";
@@ -298,24 +302,90 @@ export function InvoicePrintView({
         qty: `${line.quantity} Pcs`,
         rate: formatPlainINR(line.ratePerPiecePaise),
         discPct,
-        total: formatPlainINR(line.lineTotalPaise),
-        totalPaise: line.lineTotalPaise,
+        amount: formatPlainINR(lineNetPaise),
+        amountPaise: lineNetPaise,
       });
     });
 
     return rows;
   }, [invoice]);
 
-  const classicPageTotalPaise = useMemo(
-    () => classicRows.reduce((sum, r) => sum + r.totalPaise, 0),
+  const classicSubtotalPaise = useMemo(
+    () => classicRows.reduce((sum, r) => sum + r.amountPaise, 0),
     [classicRows]
   );
+  const classicBillDiscountPaise = invoice.billDiscountPaise ?? 0;
+  const classicTotalRowSlots = Math.max(16, classicRows.length);
 
-  const classicTotalRowSlots = Math.max(17, classicRows.length);
-  const classicShopLocation =
-    [shopSettings.address, shopSettings.village, shopSettings.city]
-      .filter(Boolean)
-      .join(", ") || "TASGAON MANERAJURI ROAD";
+  const classicCompanyName = (shopSettings.companyName || "YASHODHAN").toUpperCase();
+  const classicSubtitle = (
+    shopSettings.businessCategory || "CLOTHING WHOLESALER"
+  ).toUpperCase();
+  const classicShopLocation = useMemo(() => {
+    const parts: string[] = [];
+    for (const raw of [
+      shopSettings.address,
+      shopSettings.village,
+      shopSettings.city,
+    ]) {
+      const clean = (raw || "").trim();
+      if (!clean) continue;
+      if (!parts.some((p) => p.toLowerCase().includes(clean.toLowerCase()))) {
+        parts.push(clean);
+      }
+    }
+    return parts.join(", ") || "Tasgaon - Manerajuri Road";
+  }, [shopSettings.address, shopSettings.village, shopSettings.city]);
+
+  const classicCustomerAddress = useMemo(() => {
+    const parts: string[] = [];
+    for (const raw of [
+      invoice.customerAddress,
+      invoice.customerVillage,
+      invoice.customerCity,
+      invoice.customerDistrict,
+      invoice.customerState,
+    ]) {
+      const clean = (raw || "").trim();
+      if (!clean) continue;
+      if (
+        !parts.some(
+          (p) =>
+            p.toLowerCase() === clean.toLowerCase() ||
+            p.toLowerCase().includes(clean.toLowerCase())
+        )
+      ) {
+        parts.push(clean);
+      }
+    }
+    return parts.join(", ");
+  }, [
+    invoice.customerAddress,
+    invoice.customerVillage,
+    invoice.customerCity,
+    invoice.customerDistrict,
+    invoice.customerState,
+  ]);
+
+  const classicPlace =
+    invoice.place ||
+    invoice.customerVillage ||
+    invoice.customerCity ||
+    shopSettings.city ||
+    shopSettings.village ||
+    "Tasgaon";
+
+  const activeClassicPayLabel =
+    invoice.paymentMode === "CASH"
+      ? "Cash"
+      : invoice.paymentMode === "UPI"
+        ? "UPI"
+        : invoice.paymentMode === "BANK_TRANSFER" ||
+            invoice.paymentMode === "CHEQUE"
+          ? "Bank"
+          : invoice.paymentMode === "CREDIT"
+            ? "Credit"
+            : "";
 
   return (
     <div className="min-w-0 space-y-3 print:space-y-0">
@@ -516,241 +586,356 @@ export function InvoicePrintView({
       <div className="w-full min-w-0 overflow-x-auto pb-2 print:overflow-visible print:pb-0">
         {isClassic ? (
           /* --------------------------------------------------------------- */
-          /* FORMAT 0 (DEFAULT): CLASSIC YASHODHAN WHOLESALER BILL TEMPLATE  */
+          /* FORMAT 0 (DEFAULT): YASHODHAN WHOLESALER PRINT TEMPLATE (A4)    */
           /* --------------------------------------------------------------- */
           <article
-            aria-label={`Wholesale invoice ${invoice.invoiceNumber} (Classic Bill)`}
+            aria-label={`Wholesale invoice ${invoice.invoiceNumber} (Yashodhan Wholesaler Bill)`}
             data-print-format="CLASSIC"
-            className="print-container mx-auto w-[740px] max-w-none bg-white font-serif text-[12px] leading-snug text-[#111] shadow-[0_1px_3px_rgba(0,0,0,0.08)] sm:w-full sm:max-w-[210mm] print:w-full print:max-w-none print:text-[11px] print:shadow-none"
+            className="print-container mx-auto w-[794px] max-w-none bg-white font-sans text-[11px] leading-snug text-[#1F2937] shadow-[0_2px_10px_rgba(31,42,55,0.08)] sm:w-full sm:max-w-[210mm] print:w-full print:max-w-none print:text-[10px] print:shadow-none"
           >
-            <div className="border border-[#222] bg-white px-7 py-6 sm:px-9 sm:py-7 print:border print:border-[#222] print:p-5">
-            {/* Header */}
-            <header className="text-center">
-              <h1 className="text-[22px] font-bold uppercase tracking-wide text-[#111] print:text-[20px]">
-                {shopSettings.companyName || "YASHODHAN WHOLESALER"}
-              </h1>
-              <p className="mt-1 text-[11px] uppercase tracking-wider text-[#222]">
-                {classicShopLocation}
-              </p>
-              <p className="mt-4 text-[14px] font-bold uppercase tracking-widest text-[#111]">
-                INVOICE
-              </p>
-            </header>
+            <div className="border border-[#D1D5DB] bg-white px-6 py-5 print:border-none print:p-0">
+              {/* Top Dark-Navy & Gold Brand Header */}
+              <header className="flex flex-wrap items-start justify-between gap-4 border-b-[3px] border-[#B69256] bg-[#212D3A] px-6 py-4 text-white print:px-5 print:py-3.5">
+                <div className="min-w-0 space-y-1">
+                  <h1 className="text-[24px] font-extrabold uppercase tracking-wide leading-none text-white print:text-[22px]">
+                    {classicCompanyName}
+                  </h1>
+                  <p className="text-[10px] font-bold uppercase tracking-[0.09em] text-[#D4AF6A]">
+                    {classicSubtitle}
+                  </p>
+                  <p className="pt-0.5 text-[11px] font-medium text-[#E5E7EB]">
+                    {classicShopLocation}
+                  </p>
+                </div>
 
-            {/* Buyer & Bill Info */}
-            <section className="vf-invoice-avoid-break mt-4 grid grid-cols-12 gap-6 text-[11.5px]">
-              <div className="col-span-7 space-y-1.5">
-                <div className="flex items-baseline gap-2">
-                  <span className="shrink-0 font-normal">NAME :</span>
-                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-semibold">
-                    {invoice.customerName}
-                    {invoice.customerVillage
-                      ? ` (${invoice.customerVillage})`
-                      : ""}
-                  </span>
-                </div>
-                <div className="flex items-baseline gap-2">
-                  <span className="shrink-0 font-normal">CUST. GSTIN :</span>
-                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-mono text-[11px] font-semibold">
-                    {invoice.customerGstin || "\u00A0"}
-                  </span>
-                </div>
-                <div className="flex items-baseline gap-2">
-                  <span className="shrink-0 font-normal">MOB. NO :</span>
-                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-semibold">
-                    {invoice.customerPhone || "\u00A0"}
-                  </span>
-                </div>
-              </div>
-
-              <div className="col-span-5 space-y-1.5">
-                <div className="flex items-baseline gap-2">
-                  <span className="w-[62px] shrink-0 font-normal">BILL NO</span>
-                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-mono font-bold">
-                    {invoice.invoiceNumber}
-                  </span>
-                </div>
-                <div className="flex items-baseline gap-2">
-                  <span className="w-[62px] shrink-0 font-normal">DATE</span>
-                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-semibold">
-                    {formatDate(
-                      invoice.invoiceDate,
-                      shopSettings.dateFormat ?? "DD/MM/YYYY",
-                      shopSettings.timeZone
-                    )}
-                  </span>
-                </div>
-                <div className="flex items-baseline gap-2">
-                  <span className="w-[62px] shrink-0 font-normal">TIME</span>
-                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-semibold">
-                    {formatTime(invoice.createdAt, shopSettings.timeZone)}
-                  </span>
-                </div>
-              </div>
-            </section>
-
-            {/* Subtle top rule lines matching form layout */}
-            <div className="mt-4 w-[42%] space-y-2">
-              <div className="border-b border-[#444]" />
-              <div className="w-8 border-b border-[#444]" />
-            </div>
-
-            {/* 6-Column Classic Item Table (17 Ruled Rows) */}
-            <section className="mt-2.5">
-              <table className="vf-invoice-table w-full table-fixed border-collapse border border-[#222] text-[11.5px] print:text-[10.5px]">
-                <colgroup>
-                  <col style={{ width: "6.5%" }} />
-                  <col style={{ width: "47.5%" }} />
-                  <col style={{ width: "12%" }} />
-                  <col style={{ width: "11%" }} />
-                  <col style={{ width: "9%" }} />
-                  <col style={{ width: "14%" }} />
-                </colgroup>
-                <thead>
-                  <tr className="border-b border-[#222] bg-white font-semibold text-[#111]">
-                    <th className="border-r border-[#222] px-1.5 py-1.5 text-center">
-                      SN.
-                    </th>
-                    <th className="border-r border-[#222] px-2 py-1.5 text-center">
-                      Description Of Goods
-                    </th>
-                    <th className="border-r border-[#222] px-1.5 py-1.5 text-center">
-                      Qty.
-                    </th>
-                    <th className="border-r border-[#222] px-1.5 py-1.5 text-center">
-                      Rate
-                    </th>
-                    <th className="border-r border-[#222] px-1.5 py-1.5 text-center">
-                      Dis.%
-                    </th>
-                    <th className="px-1.5 py-1.5 text-center">Total</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {Array.from({ length: classicTotalRowSlots }).map((_, idx) => {
-                    const row = classicRows[idx];
-                    return (
-                      <tr
-                        key={row?.key ?? `classic-empty-${idx}`}
-                        className="border-b border-[#333]"
-                      >
-                        <td className="border-r border-[#222] px-1 py-1 text-center tabular-nums">
-                          {idx + 1}
-                        </td>
-                        <td className="border-r border-[#222] px-2 py-1 break-words">
-                          {row ? row.description : "\u00A0"}
-                        </td>
-                        <td className="border-r border-[#222] px-1.5 py-1 text-center tabular-nums">
-                          {row ? row.qty : ""}
-                        </td>
-                        <td className="border-r border-[#222] px-1.5 py-1 text-right tabular-nums">
-                          {row ? row.rate : ""}
-                        </td>
-                        <td className="border-r border-[#222] px-1.5 py-1 text-right tabular-nums">
-                          {row ? row.discPct : ""}
-                        </td>
-                        <td className="px-1.5 py-1 text-right font-semibold tabular-nums">
-                          {row ? row.total : ""}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </section>
-
-            {/* Below Table Totals & Payment */}
-            <section className="vf-invoice-avoid-break mt-2.5 space-y-2 text-[11.5px]">
-              <div className="grid grid-cols-12 items-baseline gap-4">
-                <div className="col-span-8 flex items-baseline gap-2">
-                  <span className="shrink-0">Rs.</span>
-                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-medium">
-                    {amountInWordsINR(invoice.grandTotalPaise)}
-                  </span>
-                </div>
-                <div className="col-span-4 flex items-baseline gap-2">
-                  <span className="shrink-0">Page Total :</span>
-                  <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 text-right font-semibold tabular-nums">
-                    {formatPlainINR(classicPageTotalPaise)}
-                  </span>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-12 items-start gap-6 pt-2">
-                <div className="col-span-7 space-y-1.5">
-                  <div className="flex items-baseline gap-2">
-                    <span className="shrink-0">Cash Paid :</span>
-                    <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-semibold tabular-nums">
-                      {formatPlainINR(invoice.paidAmountPaise)}
-                      {invoice.paymentMode !== "CASH"
-                        ? ` (${invoice.paymentMode.replaceAll("_", " ")})`
-                        : ""}
+                <div className="shrink-0 text-right">
+                  <p className="text-[9.5px] font-bold uppercase tracking-[0.09em] text-[#D4AF6A]">
+                    CONTACT
+                  </p>
+                  <p className="mt-0.5 text-[19px] font-extrabold tracking-wide leading-none text-white tabular-nums print:text-[17px]">
+                    {shopSettings.phone || "9371585845"}
+                  </p>
+                  <div className="mt-2 flex items-baseline justify-end gap-1.5 text-[10.5px] text-[#E5E7EB]">
+                    <span className="font-medium">GSTIN:</span>
+                    <span
+                      className={`inline-block min-w-[120px] border-b border-[#94A3B8] pb-0.5 text-center font-mono font-semibold ${
+                        shopSettings.gstin ? "text-white" : "text-transparent"
+                      }`}
+                    >
+                      {shopSettings.gstin || "\u00A0"}
                     </span>
                   </div>
-                  {invoice.balanceDuePaise > 0 && (
-                    <div className="flex items-baseline gap-2">
-                      <span className="shrink-0">Balance Due :</span>
-                      <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-semibold tabular-nums">
-                        {formatPlainINR(invoice.balanceDuePaise)}
+                </div>
+              </header>
+
+              {/* Centered INVOICE Title */}
+              <div className="border-b border-[#D1D5DB] py-2 text-center">
+                <h2 className="text-[16px] font-extrabold uppercase tracking-[0.12em] text-[#212D3A]">
+                  INVOICE
+                </h2>
+              </div>
+
+              {/* Two-Column Customer Details & Bill Details Card */}
+              <section className="vf-invoice-avoid-break mt-3 grid grid-cols-12 border border-[#D1D5DB] bg-[#F7F8FA]">
+                <div className="col-span-7 space-y-1.5 border-r border-[#D1D5DB] px-3.5 py-2.5">
+                  <p className="text-[9.5px] font-bold uppercase tracking-[0.08em] text-[#9E7B42]">
+                    CUSTOMER DETAILS
+                  </p>
+                  <div className="flex items-baseline gap-2 text-[10.5px]">
+                    <span className="w-[74px] shrink-0 font-semibold text-[#374151]">
+                      Name / Firm:
+                    </span>
+                    <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 font-semibold text-[#111827]">
+                      {invoice.customerName || "\u00A0"}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-2 text-[10.5px]">
+                    <span className="w-[74px] shrink-0 font-semibold text-[#374151]">
+                      Address:
+                    </span>
+                    <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 text-[#111827]">
+                      {classicCustomerAddress || "\u00A0"}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-2 text-[10.5px]">
+                    <span className="w-[74px] shrink-0 font-semibold text-[#374151]">
+                      GSTIN:
+                    </span>
+                    <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 font-mono font-semibold text-[#111827]">
+                      {invoice.customerGstin || "\u00A0"}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-2 text-[10.5px]">
+                    <span className="w-[74px] shrink-0 font-semibold text-[#374151]">
+                      Mobile:
+                    </span>
+                    <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 font-semibold tabular-nums text-[#111827]">
+                      {invoice.customerPhone || "\u00A0"}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="col-span-5 space-y-1.5 px-3.5 py-2.5">
+                  <p className="text-right text-[9.5px] font-bold uppercase tracking-[0.08em] text-[#9E7B42]">
+                    BILL DETAILS
+                  </p>
+                  <div className="flex items-baseline gap-2 text-[10.5px]">
+                    <span className="w-[56px] shrink-0 text-right font-semibold text-[#374151]">
+                      Bill No.:
+                    </span>
+                    <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 text-right font-mono font-bold text-[#111827]">
+                      {invoice.invoiceNumber}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-2 text-[10.5px]">
+                    <span className="w-[56px] shrink-0 text-right font-semibold text-[#374151]">
+                      Date:
+                    </span>
+                    <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 text-right font-semibold text-[#111827]">
+                      {formatDate(
+                        invoice.invoiceDate,
+                        shopSettings.dateFormat ?? "DD/MM/YYYY",
+                        shopSettings.timeZone
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-2 text-[10.5px]">
+                    <span className="w-[56px] shrink-0 text-right font-semibold text-[#374151]">
+                      Time:
+                    </span>
+                    <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 text-right font-semibold text-[#111827]">
+                      {formatTime(invoice.createdAt, shopSettings.timeZone)}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-2 text-[10.5px]">
+                    <span className="w-[56px] shrink-0 text-right font-semibold text-[#374151]">
+                      Place:
+                    </span>
+                    <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 text-right font-semibold text-[#111827]">
+                      {classicPlace || "\u00A0"}
+                    </span>
+                  </div>
+                </div>
+              </section>
+
+              {/* 6-Column Item Table (Dark Header, Zebra Rows, Minimum 16 Rows) */}
+              <section className="mt-3.5">
+                <table className="vf-invoice-table w-full table-fixed border-collapse border border-[#D1D5DB] text-[10.5px] print:text-[9.5px]">
+                  <colgroup>
+                    <col style={{ width: "6.5%" }} />
+                    <col style={{ width: "43.5%" }} />
+                    <col style={{ width: "13%" }} />
+                    <col style={{ width: "12%" }} />
+                    <col style={{ width: "10%" }} />
+                    <col style={{ width: "15%" }} />
+                  </colgroup>
+                  <thead>
+                    <tr className="bg-[#212D3A] text-[9.5px] font-bold uppercase tracking-wider text-white">
+                      <th className="border border-[#334155] px-1.5 py-2 text-center">
+                        S.N.
+                      </th>
+                      <th className="border border-[#334155] px-2 py-2 text-center leading-tight">
+                        DESCRIPTION OF GOODS / ARTICLE
+                      </th>
+                      <th className="border border-[#334155] px-1.5 py-2 text-center">
+                        QTY.
+                      </th>
+                      <th className="border border-[#334155] px-1.5 py-2 text-center">
+                        RATE (₹)
+                      </th>
+                      <th className="border border-[#334155] px-1.5 py-2 text-center">
+                        DISC. %
+                      </th>
+                      <th className="border border-[#334155] px-1.5 py-2 text-center">
+                        AMOUNT (₹)
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Array.from({ length: classicTotalRowSlots }).map((_, idx) => {
+                      const row = classicRows[idx];
+                      const isShaded = idx % 2 === 1;
+                      return (
+                        <tr
+                          key={row?.key ?? `classic-empty-${idx}`}
+                          className={isShaded ? "bg-[#F5F6F8]" : "bg-white"}
+                        >
+                          <td className="border border-[#D1D5DB] px-1 py-1.5 text-center tabular-nums text-[#4B5563] print:py-1">
+                            {idx + 1}
+                          </td>
+                          <td className="border border-[#D1D5DB] px-2 py-1.5 break-words font-medium text-[#111827] print:py-1">
+                            {row ? row.description : "\u00A0"}
+                          </td>
+                          <td className="border border-[#D1D5DB] px-1.5 py-1.5 text-center tabular-nums text-[#1F2937] print:py-1">
+                            {row ? row.qty : ""}
+                          </td>
+                          <td className="border border-[#D1D5DB] px-1.5 py-1.5 text-right tabular-nums text-[#1F2937] print:py-1">
+                            {row ? row.rate : ""}
+                          </td>
+                          <td className="border border-[#D1D5DB] px-1.5 py-1.5 text-right tabular-nums text-[#1F2937] print:py-1">
+                            {row ? row.discPct : ""}
+                          </td>
+                          <td className="border border-[#D1D5DB] px-1.5 py-1.5 text-right font-semibold tabular-nums text-[#111827] print:py-1">
+                            {row ? row.amount : ""}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </section>
+
+              {/* Amount in Words, Payment Mode & Totals Summary */}
+              <section className="vf-invoice-avoid-break mt-3 grid grid-cols-12 items-start gap-6">
+                <div className="col-span-7 space-y-2.5 pt-0.5">
+                  <div>
+                    <p className="text-[9.5px] font-bold uppercase tracking-[0.08em] text-[#9E7B42]">
+                      AMOUNT IN WORDS
+                    </p>
+                    <p className="mt-1.5 border-b border-[#6B7280] pb-1 text-[10.5px] font-semibold text-[#111827]">
+                      {amountInWordsINR(invoice.grandTotalPaise)}
+                    </p>
+                  </div>
+
+                  <div className="pt-0.5 text-[10.5px] text-[#374151]">
+                    <span className="font-semibold">Payment Mode: </span>
+                    {(["Cash", "UPI", "Bank", "Credit"] as const).map(
+                      (modeOpt, i) => {
+                        const isActive = activeClassicPayLabel === modeOpt;
+                        return (
+                          <React.Fragment key={modeOpt}>
+                            {i > 0 && (
+                              <span className="mx-1 text-[#9CA3AF]">/</span>
+                            )}
+                            <span
+                              className={
+                                isActive
+                                  ? "rounded bg-[#212D3A] px-1.5 py-0.5 font-bold text-white"
+                                  : "text-[#4B5563]"
+                              }
+                            >
+                              {modeOpt}
+                            </span>
+                          </React.Fragment>
+                        );
+                      }
+                    )}
+                    {invoice.paymentMode === "CHEQUE" && (
+                      <span className="ml-1.5 text-[9.5px] font-semibold text-[#212D3A]">
+                        (Cheque)
                       </span>
-                    </div>
-                  )}
-                  {invoice.notes && (
-                    <p className="pt-1 text-[10.5px] text-[#333]">
-                      Note: {invoice.notes}
+                    )}
+                  </div>
+
+                  {(invoice.paidAmountPaise > 0 || invoice.balanceDuePaise > 0) && (
+                    <p className="text-[10px] text-[#4B5563] tabular-nums">
+                      Paid: <strong className="text-[#111827]">₹{formatPlainINR(invoice.paidAmountPaise)}</strong>
+                      {invoice.balanceDuePaise > 0 && (
+                        <>
+                          {" "}• Balance Due:{" "}
+                          <strong className="text-[#9E7B42]">
+                            ₹{formatPlainINR(invoice.balanceDuePaise)}
+                          </strong>
+                        </>
+                      )}
+                      {invoice.paymentReferenceNo
+                        ? ` • Ref: ${invoice.paymentReferenceNo}`
+                        : ""}
                     </p>
                   )}
                 </div>
 
-                <div className="col-span-5 space-y-1.5 tabular-nums">
+                <div className="col-span-5 space-y-1 text-[10.5px] tabular-nums">
                   <div className="flex items-baseline gap-2">
-                    <span className="w-[78px] shrink-0">Total :</span>
-                    <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 text-right font-medium">
-                      {formatPlainINR(invoice.grossAmountPaise)}
+                    <span className="w-[138px] shrink-0 text-right text-[#4B5563]">
+                      Subtotal
                     </span>
-                  </div>
-                  {invoice.gstEnabled && invoice.totalGstPaise > 0 && (
-                    <div className="flex items-baseline gap-2">
-                      <span className="w-[78px] shrink-0">GST :</span>
-                      <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 text-right font-medium">
-                        {formatPlainINR(invoice.totalGstPaise)}
-                      </span>
-                    </div>
-                  )}
-                  <div className="flex items-baseline gap-2">
-                    <span className="w-[78px] shrink-0">Discount :</span>
-                    <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 text-right font-medium">
-                      {formatPlainINR(invoice.discountPaise)}
+                    <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 text-right font-semibold text-[#111827]">
+                      {formatPlainINR(classicSubtotalPaise)}
                     </span>
                   </div>
                   <div className="flex items-baseline gap-2">
-                    <span className="w-[78px] shrink-0 font-bold">
-                      G. Total :
+                    <span className="w-[138px] shrink-0 text-right text-[#4B5563]">
+                      Less: Discount
                     </span>
-                    <span className="min-w-0 flex-1 border-b border-[#222] pb-0.5 text-right text-[13px] font-bold">
-                      {formatPlainINR(invoice.grandTotalPaise)}
+                    <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 text-right font-medium text-[#111827]">
+                      {formatPlainINR(classicBillDiscountPaise)}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-2">
+                    <span className="w-[138px] shrink-0 text-right text-[#4B5563]">
+                      Tax / GST (if applicable)
+                    </span>
+                    <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 text-right font-medium text-[#111827]">
+                      {invoice.gstEnabled
+                        ? invoice.taxMode === "INCLUSIVE"
+                          ? `Incl. ${formatPlainINR(invoice.totalGstPaise)}`
+                          : formatPlainINR(invoice.totalGstPaise)
+                        : "0.00"}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-2">
+                    <span className="w-[138px] shrink-0 text-right text-[#4B5563]">
+                      ROUND OFF
+                    </span>
+                    <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 text-right font-medium text-[#111827]">
+                      {invoice.roundOffPaise > 0
+                        ? `+${formatPlainINR(invoice.roundOffPaise)}`
+                        : formatPlainINR(invoice.roundOffPaise)}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 flex items-baseline gap-2 border-t-[1.5px] border-[#B69256] pt-1.5">
+                    <span className="w-[138px] shrink-0 text-right text-[11.5px] font-extrabold uppercase tracking-wide text-[#212D3A]">
+                      GRAND TOTAL
+                    </span>
+                    <span className="min-w-0 flex-1 text-right text-[13px] font-extrabold text-[#212D3A]">
+                      ₹ {formatPlainINR(invoice.grandTotalPaise)}
                     </span>
                   </div>
                 </div>
-              </div>
-            </section>
+              </section>
 
-            {/* Footer */}
-            <footer className="vf-invoice-avoid-break mt-6 border-t border-[#444] pt-3">
-              <div className="flex max-w-[320px] items-baseline gap-2 text-[11.5px]">
-                <span className="shrink-0">GSTIN :</span>
-                <span className="min-w-0 flex-1 border-b border-[#333] pb-0.5 font-mono font-semibold">
-                  {shopSettings.gstin || "\u00A0"}
-                </span>
-              </div>
+              {/* Footer: Remarks / Terms, Received By, Authorized Signatory & Thank You */}
+              <footer className="vf-invoice-avoid-break mt-4 border-t-[1.5px] border-[#B69256] pt-2.5">
+                <div className="flex items-baseline gap-2 text-[10px]">
+                  <span className="shrink-0 font-bold uppercase tracking-[0.06em] text-[#9E7B42]">
+                    REMARKS / TERMS:
+                  </span>
+                  <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 text-[#374151]">
+                    {invoice.notes || termsText || "\u00A0"}
+                  </span>
+                </div>
 
-              <div className="mt-4 space-y-2 text-[11.5px] font-bold uppercase tracking-wide text-[#111]">
-                <p>GOODS ONCE SOLD WILL NOT BE TAKEN BACK.</p>
-                <p>NO EXCHANGE WITHOUT BILL &amp; BARCODE.</p>
-                <p>EXCHANGE TIME 1 PM TO 4 PM</p>
-                <p className="pt-1">THANK YOU !!! &nbsp;&nbsp; VISIT AGAIN !!!</p>
-              </div>
-            </footer>
+                <div className="mt-5 flex items-end justify-between gap-6 text-[10.5px]">
+                  <div className="flex items-baseline gap-2">
+                    <span className="shrink-0 font-medium text-[#374151]">
+                      Received By:
+                    </span>
+                    <span className="inline-block min-w-[175px] border-b border-[#6B7280] pb-0.5 font-semibold text-[#111827]">
+                      {invoice.receivedBy || "\u00A0"}
+                    </span>
+                  </div>
+
+                  <div className="text-right">
+                    <p className="font-bold text-[#212D3A]">
+                      For {classicCompanyName}
+                    </p>
+                    <p className="mt-5 text-[10px] text-[#6B7280]">
+                      Authorized Signatory
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-4 text-center">
+                  <p className="text-[10.5px] font-bold uppercase tracking-[0.09em] text-[#9E7B42]">
+                    THANK YOU FOR YOUR BUSINESS
+                  </p>
+                  <p className="mt-0.5 text-[9.5px] text-[#6B7280]">
+                    {classicCompanyName} | {shopSettings.phone || "9371585845"} |{" "}
+                    {classicShopLocation}
+                  </p>
+                </div>
+              </footer>
             </div>
           </article>
         ) : isThermal ? (

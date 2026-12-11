@@ -4,16 +4,13 @@ import React, { useMemo, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
-  Building2,
   Check,
   CheckCircle2,
   CreditCard,
   FilePlus2,
   Layers,
-  MapPin,
   Minus,
   Package,
-  Phone,
   Plus,
   Printer,
   Receipt,
@@ -171,6 +168,37 @@ export function BillingClient({
   );
   const [customerSearch, setCustomerSearch] = useState("");
   const [addCustomerOpen, setAddCustomerOpen] = useState(false);
+  const [customerMode, setCustomerMode] = useState<"existing" | "new">(
+    "existing"
+  );
+  const [billCustomerName, setBillCustomerName] = useState<string>(
+    initialCustomer?.shopName ?? ""
+  );
+  const [billCustomerAddress, setBillCustomerAddress] = useState<string>(() =>
+    initialCustomer
+      ? [
+          initialCustomer.address,
+          initialCustomer.village,
+          initialCustomer.city,
+          initialCustomer.district,
+        ]
+          .filter(Boolean)
+          .join(", ")
+      : ""
+  );
+  const [billCustomerGstin, setBillCustomerGstin] = useState<string>(
+    initialCustomer?.gstin ?? ""
+  );
+  const [billCustomerPhone, setBillCustomerPhone] = useState<string>(
+    initialCustomer?.phone ?? ""
+  );
+  const [billPlace, setBillPlace] = useState<string>(
+    initialCustomer?.village ||
+      initialCustomer?.city ||
+      bootstrap.shopSettings.city ||
+      bootstrap.shopSettings.village ||
+      "Tasgaon"
+  );
 
   // Product / Item builder state
   const [productSearch, setProductSearch] = useState("");
@@ -227,6 +255,7 @@ export function BillingClient({
   const [amountReceivedInput, setAmountReceivedInput] = useState<string>("");
   const [referenceNo, setReferenceNo] = useState<string>("");
   const [notes, setNotes] = useState<string>("");
+  const [receivedBy, setReceivedBy] = useState<string>("");
 
   // Save & confirmation state
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() =>
@@ -408,8 +437,35 @@ export function BillingClient({
       : Math.max(0, rupeesToPaise(Number(amountReceivedInput || 0)));
   const balanceDuePaise = grandTotalPaise - amountReceivedPaise;
 
+  function formatCustomerDisplayAddress(c: BillingCustomerOptionDTO): string {
+    const parts: string[] = [];
+    for (const raw of [c.address, c.village, c.city, c.district]) {
+      const clean = (raw || "").trim();
+      if (!clean) continue;
+      if (
+        !parts.some((p) => p.toLowerCase() === clean.toLowerCase()) &&
+        !parts.some((p) => p.toLowerCase().includes(clean.toLowerCase()))
+      ) {
+        parts.push(clean);
+      }
+    }
+    return parts.join(", ");
+  }
+
   function handleSelectCustomer(c: BillingCustomerOptionDTO) {
+    setCustomerMode("existing");
     setSelectedCustomerId(c._id);
+    setBillCustomerName(c.shopName);
+    setBillCustomerAddress(formatCustomerDisplayAddress(c));
+    setBillCustomerGstin(c.gstin || "");
+    setBillCustomerPhone(c.phone || "");
+    setBillPlace(
+      c.village ||
+        c.city ||
+        bootstrap.shopSettings.city ||
+        bootstrap.shopSettings.village ||
+        "Tasgaon"
+    );
     setDueDate(
       addDaysISO(
         invoiceDate,
@@ -423,6 +479,23 @@ export function BillingClient({
           c.stateCode.trim() !== bootstrap.shopSettings.stateCode.trim()
       )
     );
+  }
+
+  function handleSwitchCustomerMode(mode: "existing" | "new") {
+    setCustomerMode(mode);
+    if (mode === "new") {
+      setSelectedCustomerId("");
+      setBillCustomerName("");
+      setBillCustomerAddress("");
+      setBillCustomerGstin("");
+      setBillCustomerPhone("");
+      setBillPlace(
+        bootstrap.shopSettings.city ||
+          bootstrap.shopSettings.village ||
+          "Tasgaon"
+      );
+      setIsInterState(false);
+    }
   }
 
   function handleSelectProduct(productId: string) {
@@ -992,10 +1065,43 @@ export function BillingClient({
 
   async function handleSaveInvoice() {
     if (saving) return;
-    if (!selectedCustomer) {
+    if (customerMode === "existing" && !selectedCustomer) {
       toast({
         title: "Select a customer",
-        description: "Choose a retail shop or add a new retailer first.",
+        description: "Choose a customer or switch to New Customer to enter details.",
+        variant: "error",
+      });
+      return;
+    }
+    if (customerMode === "new") {
+      if (billCustomerName.trim().length < 2) {
+        toast({
+          title: "Customer Name / Firm required",
+          description: "Enter at least 2 characters for Name / Firm.",
+          variant: "error",
+        });
+        return;
+      }
+      if (billCustomerPhone.replace(/\D/g, "").length < 6) {
+        toast({
+          title: "Valid Mobile number required",
+          description: "Enter the customer's mobile number.",
+          variant: "error",
+        });
+        return;
+      }
+    }
+    const cleanBillGstin = billCustomerGstin.trim().toUpperCase();
+    if (
+      cleanBillGstin &&
+      !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/.test(
+        cleanBillGstin
+      )
+    ) {
+      toast({
+        title: "Invalid Customer GSTIN",
+        description:
+          "Enter a valid 15-character GSTIN (e.g. 27ABCDE1234F1Z5) or leave blank.",
         variant: "error",
       });
       return;
@@ -1037,13 +1143,50 @@ export function BillingClient({
 
     setSaving(true);
     try {
+      let targetCustomerId = selectedCustomer?._id ?? "";
+
+      if (customerMode === "new") {
+        const custRes = await fetch("/api/customers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shopName: billCustomerName.trim(),
+            phone: billCustomerPhone.trim(),
+            address: billCustomerAddress.trim(),
+            village: billPlace.trim(),
+            city: billPlace.trim(),
+            gstin: cleanBillGstin,
+            stateCode:
+              /^\d{2}/.test(cleanBillGstin)
+                ? cleanBillGstin.slice(0, 2)
+                : bootstrap.shopSettings.stateCode || "27",
+          }),
+        });
+        const custData = await custRes.json();
+        if (!custRes.ok || !custData.customer?._id) {
+          toast({
+            title: "Could not save customer",
+            description:
+              custData.error || "Check customer details and try again.",
+            variant: "error",
+          });
+          return;
+        }
+        targetCustomerId = custData.customer._id;
+      }
+
       const res = await fetch("/api/billing/invoices", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          customerId: selectedCustomer._id,
+          customerId: targetCustomerId,
           invoiceDate,
           dueDate,
+          place: billPlace.trim(),
+          customerName: billCustomerName.trim() || undefined,
+          customerAddress: billCustomerAddress.trim(),
+          customerPhone: billCustomerPhone.trim() || undefined,
+          customerGstin: cleanBillGstin,
           isInterState,
           sizeSetLines: setCart.map((s) => ({
             sizeSetId: s.sizeSetId,
@@ -1068,6 +1211,7 @@ export function BillingClient({
             paymentMode === "CREDIT" ? 0 : Number(amountReceivedInput || 0),
           referenceNo,
           notes,
+          receivedBy: receivedBy.trim(),
           idempotencyKey,
         }),
       });
@@ -1089,7 +1233,7 @@ export function BillingClient({
         description: `Saved ${data.invoice.totalPieces} shirt pcs for ${data.invoice.customerName}.`,
         variant: "success",
       });
-      await refreshBootstrapAndHistory(selectedCustomer._id);
+      await refreshBootstrapAndHistory(targetCustomerId);
     } finally {
       setSaving(false);
     }
@@ -1105,6 +1249,7 @@ export function BillingClient({
     setAmountReceivedInput("");
     setReferenceNo("");
     setNotes("");
+    setReceivedBy("");
     setInvoiceDate(toISODateInput());
     setDueDate(
       addDaysISO(
@@ -1233,36 +1378,44 @@ export function BillingClient({
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
               <SectionCard
                 className="min-w-0 lg:col-span-5"
-                title="1. Bill Header & Retailer"
-                description="Select retail clothing shop or add a new retailer without leaving billing."
+                title="1. Bill & Customer Details"
+                description="Enter customer details (Name / Firm, Address, GSTIN, Mobile) and bill place."
                 action={
                   canManageCustomers ? (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      onClick={() => setAddCustomerOpen(true)}
-                    >
-                      <UserPlus className="h-3.5 w-3.5" />
-                      Add Retailer
-                    </Button>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={customerMode === "new" ? "default" : "outline"}
+                        onClick={() =>
+                          handleSwitchCustomerMode(
+                            customerMode === "new" ? "existing" : "new"
+                          )
+                        }
+                      >
+                        <UserPlus className="h-3.5 w-3.5" />
+                        {customerMode === "new"
+                          ? "Use Existing"
+                          : "New Customer"}
+                      </Button>
+                    </div>
                   ) : null
                 }
               >
                 <div className="space-y-3.5">
-                  {/* Invoice Ref / Dates */}
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {/* Bill Details: Bill No., Date, Place */}
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                     <div className="space-y-1">
-                      <Label className="text-xs">Invoice No. (Auto)</Label>
+                      <Label className="text-xs">Bill No. (Auto)</Label>
                       <Input
                         readOnly
-                        value={`${bootstrap.nextInvoicePreviewNumber} (Auto on Save)`}
+                        value={bootstrap.nextInvoicePreviewNumber}
                         className="bg-[#F7FAFC] font-mono text-xs text-[#1B679D]"
                       />
                     </div>
                     <div className="space-y-1">
                       <Label htmlFor="pos-inv-date" className="text-xs">
-                        Invoice Date *
+                        Date *
                       </Label>
                       <Input
                         id="pos-inv-date"
@@ -1280,151 +1433,223 @@ export function BillingClient({
                         }}
                       />
                     </div>
-                  </div>
-
-                  {/* Customer Search & Quick Picker */}
-                  <div className="space-y-2">
-                    <Label htmlFor="pos-cust-search" className="text-xs">
-                      Search Customer by Shop Name, Mobile or Village *
-                    </Label>
-                    <div className="relative">
-                      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#718096]" />
+                    <div className="space-y-1">
+                      <Label htmlFor="pos-bill-place" className="text-xs">
+                        Place
+                      </Label>
                       <Input
-                        id="pos-cust-search"
-                        value={customerSearch}
-                        onChange={(e) => setCustomerSearch(e.target.value)}
-                        placeholder="e.g. Sai Collection or 9876543210..."
-                        className="pl-9"
+                        id="pos-bill-place"
+                        value={billPlace}
+                        onChange={(e) => setBillPlace(e.target.value)}
+                        placeholder="e.g. Tasgaon"
                       />
                     </div>
-
-                    <NativeSelect
-                      aria-label="Select retailer shop"
-                      value={selectedCustomerId}
-                      onChange={(e) => {
-                        const chosen = bootstrap.customers.find(
-                          (c) => c._id === e.target.value
-                        );
-                        if (chosen) handleSelectCustomer(chosen);
-                        else setSelectedCustomerId("");
-                      }}
-                    >
-                      <option value="">
-                        -- Choose Retailer Shop ({bootstrap.customers.length}{" "}
-                        active) --
-                      </option>
-                      {bootstrap.customers.map((c) => (
-                        <option key={c._id} value={c._id}>
-                          {c.shopName} • {c.phone}
-                          {c.village ? ` (${c.village})` : ""} — Due{" "}
-                          {formatPaiseINR(c.outstandingBalancePaise)}
-                        </option>
-                      ))}
-                    </NativeSelect>
-
-                    {customerSearch.trim().length > 0 && (
-                      <div className="max-h-44 space-y-1.5 overflow-y-auto rounded-lg border border-[#E4ECF2] bg-[#F7FAFC] p-2">
-                        {filteredCustomers.length === 0 ? (
-                          <p className="px-2 py-1.5 text-xs text-[#718096]">
-                            No retailer matching &ldquo;{customerSearch}&rdquo;.
-                          </p>
-                        ) : (
-                          filteredCustomers.map((c) => (
-                            <button
-                              key={c._id}
-                              type="button"
-                              onClick={() => {
-                                handleSelectCustomer(c);
-                                setCustomerSearch("");
-                              }}
-                              className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition ${
-                                c._id === selectedCustomerId
-                                  ? "border-[#2787C9] bg-[#EAF5FC]"
-                                  : "border-[#E4ECF2] bg-white hover:bg-[#EAF5FC]/50"
-                              }`}
-                            >
-                              <div className="min-w-0">
-                                <p className="truncate font-semibold text-[#243447]">
-                                  {c.shopName}
-                                </p>
-                                <p className="truncate text-[11px] text-[#718096]">
-                                  {c.phone}
-                                  {c.village ? ` • ${c.village}` : ""}
-                                  {c.ownerName ? ` • ${c.ownerName}` : ""}
-                                </p>
-                              </div>
-                              <span className="shrink-0 font-semibold tabular-nums text-[#D99B32]">
-                                {formatPaiseINR(c.outstandingBalancePaise)}
-                              </span>
-                            </button>
-                          ))
-                        )}
-                      </div>
-                    )}
                   </div>
 
-                  {/* Selected Retailer Info Box */}
-                  {selectedCustomer ? (
-                    <div className="rounded-xl border border-[#BFE0F5] bg-[#EAF5FC]/60 p-3 text-xs">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <Building2 className="h-3.5 w-3.5 shrink-0 text-[#1B679D]" />
-                            <p className="font-bold text-[#243447]">
-                              {selectedCustomer.shopName}
+                  {/* Customer Search & Picker (Existing Customer Mode) */}
+                  {customerMode === "existing" && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <Label htmlFor="pos-cust-search" className="text-xs">
+                          Select Saved Customer (Shop, Mobile or Village) *
+                        </Label>
+                        {canManageCustomers && (
+                          <button
+                            type="button"
+                            onClick={() => setAddCustomerOpen(true)}
+                            className="text-[11px] font-semibold text-[#1B679D] hover:underline"
+                          >
+                            + Full Customer Form
+                          </button>
+                        )}
+                      </div>
+                      <div className="relative">
+                        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#718096]" />
+                        <Input
+                          id="pos-cust-search"
+                          value={customerSearch}
+                          onChange={(e) => setCustomerSearch(e.target.value)}
+                          placeholder="e.g. Sai Collection or 9876543210..."
+                          className="pl-9"
+                        />
+                      </div>
+
+                      <NativeSelect
+                        aria-label="Select retailer shop"
+                        value={selectedCustomerId}
+                        onChange={(e) => {
+                          const chosen = bootstrap.customers.find(
+                            (c) => c._id === e.target.value
+                          );
+                          if (chosen) handleSelectCustomer(chosen);
+                          else {
+                            setSelectedCustomerId("");
+                            setBillCustomerName("");
+                            setBillCustomerAddress("");
+                            setBillCustomerGstin("");
+                            setBillCustomerPhone("");
+                          }
+                        }}
+                      >
+                        <option value="">
+                          -- Choose Customer ({bootstrap.customers.length}{" "}
+                          active) --
+                        </option>
+                        {bootstrap.customers.map((c) => (
+                          <option key={c._id} value={c._id}>
+                            {c.shopName} • {c.phone}
+                            {c.village ? ` (${c.village})` : ""} — Due{" "}
+                            {formatPaiseINR(c.outstandingBalancePaise)}
+                          </option>
+                        ))}
+                      </NativeSelect>
+
+                      {customerSearch.trim().length > 0 && (
+                        <div className="max-h-44 space-y-1.5 overflow-y-auto rounded-lg border border-[#E4ECF2] bg-[#F7FAFC] p-2">
+                          {filteredCustomers.length === 0 ? (
+                            <p className="px-2 py-1.5 text-xs text-[#718096]">
+                              No customer matching &ldquo;{customerSearch}&rdquo;.
                             </p>
+                          ) : (
+                            filteredCustomers.map((c) => (
+                              <button
+                                key={c._id}
+                                type="button"
+                                onClick={() => {
+                                  handleSelectCustomer(c);
+                                  setCustomerSearch("");
+                                }}
+                                className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left text-xs transition ${
+                                  c._id === selectedCustomerId
+                                    ? "border-[#2787C9] bg-[#EAF5FC]"
+                                    : "border-[#E4ECF2] bg-white hover:bg-[#EAF5FC]/50"
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <p className="truncate font-semibold text-[#243447]">
+                                    {c.shopName}
+                                  </p>
+                                  <p className="truncate text-[11px] text-[#718096]">
+                                    {c.phone}
+                                    {c.village ? ` • ${c.village}` : ""}
+                                    {c.ownerName ? ` • ${c.ownerName}` : ""}
+                                  </p>
+                                </div>
+                                <span className="shrink-0 font-semibold tabular-nums text-[#D99B32]">
+                                  {formatPaiseINR(c.outstandingBalancePaise)}
+                                </span>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Customer Details Form (Prints directly on Invoice PDF) */}
+                  {(customerMode === "new" || selectedCustomer) && (
+                    <div className="space-y-2.5 rounded-xl border border-[#BFE0F5] bg-[#EAF5FC]/45 p-3 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-[#1B679D]">
+                          {customerMode === "new"
+                            ? "New Customer Details (Auto-saved)"
+                            : "Customer Details on Bill"}
+                        </span>
+                        {selectedCustomer && (
+                          <div className="flex items-center gap-2">
                             <Badge
                               variant="outline"
                               className="bg-white font-mono text-[10px]"
                             >
                               {selectedCustomer.customerCode}
                             </Badge>
+                            <span
+                              className={`font-bold tabular-nums ${
+                                selectedCustomer.outstandingBalancePaise > 0
+                                  ? "text-[#D99B32]"
+                                  : "text-[#229B70]"
+                              }`}
+                            >
+                              Due:{" "}
+                              {formatPaiseINR(
+                                selectedCustomer.outstandingBalancePaise
+                              )}
+                            </span>
                           </div>
-                          {selectedCustomer.ownerName && (
-                            <p className="mt-1 text-[#243447]">
-                              Owner:{" "}
-                              <strong>{selectedCustomer.ownerName}</strong>
-                            </p>
-                          )}
-                          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[#556477]">
-                            {selectedCustomer.village && (
-                              <span className="inline-flex items-center gap-1">
-                                <MapPin className="h-3 w-3 shrink-0" />
-                                {selectedCustomer.village}
-                                {selectedCustomer.district
-                                  ? `, ${selectedCustomer.district}`
-                                  : ""}
-                              </span>
-                            )}
-                            {selectedCustomer.phone && (
-                              <span className="inline-flex items-center gap-1 font-medium text-[#1B679D]">
-                                <Phone className="h-3 w-3 shrink-0" />
-                                {selectedCustomer.phone}
-                              </span>
-                            )}
-                          </div>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <div className="space-y-1 sm:col-span-2">
+                          <Label htmlFor="pos-cust-name" className="text-[11px]">
+                            Name / Firm *
+                          </Label>
+                          <Input
+                            id="pos-cust-name"
+                            value={billCustomerName}
+                            onChange={(e) => setBillCustomerName(e.target.value)}
+                            placeholder="Customer or Firm Name"
+                            className="h-9 bg-white text-xs"
+                          />
                         </div>
 
-                        <div className="shrink-0 text-right">
-                          <span className="block text-[10px] font-medium uppercase tracking-wide text-[#718096]">
-                            Outstanding
-                          </span>
-                          <span
-                            className={`text-sm font-bold tabular-nums ${
-                              selectedCustomer.outstandingBalancePaise > 0
-                                ? "text-[#D99B32]"
-                                : "text-[#229B70]"
-                            }`}
-                          >
-                            {formatPaiseINR(
-                              selectedCustomer.outstandingBalancePaise
-                            )}
-                          </span>
+                        <div className="space-y-1 sm:col-span-2">
+                          <Label htmlFor="pos-cust-addr" className="text-[11px]">
+                            Address
+                          </Label>
+                          <Input
+                            id="pos-cust-addr"
+                            value={billCustomerAddress}
+                            onChange={(e) =>
+                              setBillCustomerAddress(e.target.value)
+                            }
+                            placeholder="Shop / Market Road, Village, City"
+                            className="h-9 bg-white text-xs"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <Label htmlFor="pos-cust-gstin" className="text-[11px]">
+                            GSTIN
+                          </Label>
+                          <Input
+                            id="pos-cust-gstin"
+                            value={billCustomerGstin}
+                            onChange={(e) => {
+                              const clean = e.target.value
+                                .toUpperCase()
+                                .replace(/[^A-Z0-9]/g, "")
+                                .slice(0, 15);
+                              setBillCustomerGstin(clean);
+                              if (/^\d{2}/.test(clean)) {
+                                setIsInterState(
+                                  clean.slice(0, 2) !==
+                                    (bootstrap.shopSettings.stateCode || "27")
+                                );
+                              }
+                            }}
+                            placeholder="Optional 15-char GSTIN"
+                            className="h-9 bg-white font-mono text-xs"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <Label htmlFor="pos-cust-phone" className="text-[11px]">
+                            Mobile *
+                          </Label>
+                          <Input
+                            id="pos-cust-phone"
+                            type="tel"
+                            value={billCustomerPhone}
+                            onChange={(e) => setBillCustomerPhone(e.target.value)}
+                            placeholder="10-digit Mobile No."
+                            className="h-9 bg-white text-xs"
+                          />
                         </div>
                       </div>
 
                       {bootstrap.shopSettings.gstEnabled && (
-                        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[#BFE0F5] pt-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#BFE0F5] pt-2">
                           <span className="text-[11px] text-[#556477]">
                             Tax Supply Type:
                           </span>
@@ -1444,10 +1669,14 @@ export function BillingClient({
                         </div>
                       )}
                     </div>
-                  ) : (
+                  )}
+
+                  {customerMode === "existing" && !selectedCustomer && (
                     <div className="rounded-xl border border-dashed border-[#CBD8E3] bg-[#F7FAFC] p-3 text-center text-xs text-[#718096]">
-                      Select a retail shop above to view village, owner, mobile
-                      &amp; outstanding balance.
+                      Select a saved customer above
+                      {canManageCustomers
+                        ? ' or click "New Customer" to enter Name / Firm, Address, GSTIN & Mobile.'
+                        : "."}
                     </div>
                   )}
                 </div>
@@ -2834,16 +3063,29 @@ export function BillingClient({
                       </div>
                     </div>
 
-                    <div className="space-y-1">
-                      <Label htmlFor="pos-remarks" className="text-xs">
-                        Remarks / Dispatch Note
-                      </Label>
-                      <Input
-                        id="pos-remarks"
-                        value={notes}
-                        onChange={(e) => setNotes(e.target.value)}
-                        placeholder="Transport LR #, bundle count, etc."
-                      />
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      <div className="space-y-1">
+                        <Label htmlFor="pos-remarks" className="text-xs">
+                          Remarks / Terms
+                        </Label>
+                        <Input
+                          id="pos-remarks"
+                          value={notes}
+                          onChange={(e) => setNotes(e.target.value)}
+                          placeholder="Transport LR #, bundle count, terms..."
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="pos-received-by" className="text-xs">
+                          Received By (Optional)
+                        </Label>
+                        <Input
+                          id="pos-received-by"
+                          value={receivedBy}
+                          onChange={(e) => setReceivedBy(e.target.value)}
+                          placeholder="Receiver name (leave blank for signature)"
+                        />
+                      </div>
                     </div>
 
                     {/* Live Balance Readout */}
@@ -2877,7 +3119,10 @@ export function BillingClient({
                       onClick={() => void handleSaveInvoice()}
                       disabled={
                         saving ||
-                        !selectedCustomer ||
+                        (customerMode === "existing" && !selectedCustomer) ||
+                        (customerMode === "new" &&
+                          (billCustomerName.trim().length < 2 ||
+                            billCustomerPhone.replace(/\D/g, "").length < 6)) ||
                         !billCalculation ||
                         balanceDuePaise < 0
                       }
