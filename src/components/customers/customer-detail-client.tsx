@@ -34,6 +34,7 @@ import { StatusBadge } from "@/components/shared/status-badge";
 import { EmptyState } from "@/components/shared/empty-state";
 import { CustomerFormDialog } from "@/components/customers/customer-form-dialog";
 import { RecordCustomerPaymentDialog } from "@/components/customers/record-customer-payment-dialog";
+import { ReturnProductDialog } from "@/components/billing/return-product-dialog";
 import { formatDate, formatPaiseINR } from "@/lib/format";
 import { hasPermission } from "@/lib/auth/permissions";
 import type { UserRole } from "@/types/next-auth";
@@ -90,9 +91,12 @@ export function CustomerDetailClient({
 
   const [editOpen, setEditOpen] = useState(false);
   const [payOpen, setPayOpen] = useState(false);
+  const [returnOpen, setReturnOpen] = useState(false);
   const [preselectInvoiceId, setPreselectInvoiceId] = useState<
     string | undefined
   >(undefined);
+  const [returnInvoiceId, setReturnInvoiceId] = useState<string>("");
+  const [returnInvoiceNumber, setReturnInvoiceNumber] = useState<string>("");
 
   const statementSectionRef = useRef<HTMLDivElement | null>(null);
 
@@ -281,6 +285,21 @@ export function CustomerDetailClient({
               >
                 <CreditCard className="h-4 w-4" />
                 Record Payment
+              </Button>
+            )}
+            {canBill && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setReturnInvoiceId("");
+                  setReturnInvoiceNumber("");
+                  setReturnOpen(true);
+                }}
+              >
+                <RotateCcw className="h-4 w-4" />
+                Return Product
               </Button>
             )}
             <Button
@@ -789,20 +808,41 @@ export function CustomerDetailClient({
                           </div>
                         </div>
 
-                        {canCollect &&
-                          inv.status === "ISSUED" &&
-                          inv.balanceDuePaise > 0 && (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="outline"
-                              className="mt-2.5 w-full"
-                              onClick={() => openPaymentDialog(inv._id)}
-                            >
-                              <CreditCard className="h-3.5 w-3.5" />
-                              Receive Payment for Bill
-                            </Button>
-                          )}
+                        {inv.status === "ISSUED" && (canCollect || canBill) && (
+                          <div className="mt-2.5 grid grid-cols-2 gap-2">
+                            {canCollect && inv.balanceDuePaise > 0 && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                onClick={() => openPaymentDialog(inv._id)}
+                              >
+                                <CreditCard className="h-3.5 w-3.5" />
+                                Receive Payment
+                              </Button>
+                            )}
+                            {canBill && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className={
+                                  canCollect && inv.balanceDuePaise > 0
+                                    ? ""
+                                    : "col-span-2"
+                                }
+                                onClick={() => {
+                                  setReturnInvoiceId(inv._id);
+                                  setReturnInvoiceNumber(inv.invoiceNumber);
+                                  setReturnOpen(true);
+                                }}
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                                Return Product
+                              </Button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -880,27 +920,50 @@ export function CustomerDetailClient({
                               </span>
                             </td>
                             <td className="whitespace-nowrap px-3 py-2.5 text-right">
-                              {canCollect &&
-                              inv.status === "ISSUED" &&
-                              inv.balanceDuePaise > 0 ? (
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-7 px-2.5 text-xs"
-                                  onClick={() => openPaymentDialog(inv._id)}
-                                >
-                                  Pay
-                                </Button>
-                              ) : (
-                                <StatusBadge
-                                  status={
-                                    inv.status === "CANCELLED"
-                                      ? "CANCELLED"
-                                      : inv.paymentStatus
-                                  }
-                                />
-                              )}
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                {canCollect &&
+                                  inv.status === "ISSUED" &&
+                                  inv.balanceDuePaise > 0 && (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="outline"
+                                      className="h-7 px-2.5 text-xs"
+                                      onClick={() => openPaymentDialog(inv._id)}
+                                    >
+                                      Pay
+                                    </Button>
+                                  )}
+                                {canBill && inv.status === "ISSUED" && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-7 px-2.5 text-xs"
+                                    onClick={() => {
+                                      setReturnInvoiceId(inv._id);
+                                      setReturnInvoiceNumber(inv.invoiceNumber);
+                                      setReturnOpen(true);
+                                    }}
+                                  >
+                                    Return
+                                  </Button>
+                                )}
+                                {!(
+                                  (canCollect &&
+                                    inv.status === "ISSUED" &&
+                                    inv.balanceDuePaise > 0) ||
+                                  (canBill && inv.status === "ISSUED")
+                                ) && (
+                                  <StatusBadge
+                                    status={
+                                      inv.status === "CANCELLED"
+                                        ? "CANCELLED"
+                                        : inv.paymentStatus
+                                    }
+                                  />
+                                )}
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -1055,12 +1118,44 @@ export function CustomerDetailClient({
               title="Sales Returns & Credit Notes"
               description="Returned shirts and credit notes that automatically reduce this retailer's outstanding balance."
               icon={RotateCcw}
+              action={
+                canBill ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => {
+                      setReturnInvoiceId("");
+                      setReturnInvoiceNumber("");
+                      setReturnOpen(true);
+                    }}
+                  >
+                    <RotateCcw className="h-4 w-4" />
+                    Return Product
+                  </Button>
+                ) : undefined
+              }
             >
               {returns.length === 0 ? (
                 <EmptyState
                   icon={<RotateCcw className="h-6 w-6" />}
                   title="No sales returns recorded"
                   description="Sales returns and credit notes posted against invoices for this customer will appear here."
+                  action={
+                    canBill ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => {
+                          setReturnInvoiceId("");
+                          setReturnInvoiceNumber("");
+                          setReturnOpen(true);
+                        }}
+                      >
+                        <RotateCcw className="h-4 w-4" />
+                        Return Product
+                      </Button>
+                    ) : undefined
+                  }
                 />
               ) : (
                 <div className="space-y-2.5">
@@ -1117,6 +1212,24 @@ export function CustomerDetailClient({
         }}
         openInvoices={openInvoices}
         preselectedInvoiceId={preselectInvoiceId}
+        onRecorded={() => void reloadProfile()}
+      />
+
+      <ReturnProductDialog
+        open={returnOpen}
+        onOpenChange={setReturnOpen}
+        initialCustomerId={customer._id}
+        initialCustomerName={customer.shopName}
+        initialSalesInvoiceId={returnInvoiceId}
+        initialInvoiceNumber={returnInvoiceNumber}
+        lockCustomer
+        customerInvoices={invoices.map((i) => ({
+          _id: i._id,
+          invoiceNumber: i.invoiceNumber,
+          invoiceDate: i.invoiceDate,
+          status: i.status,
+          grandTotalPaise: i.grandTotalPaise,
+        }))}
         onRecorded={() => void reloadProfile()}
       />
     </div>

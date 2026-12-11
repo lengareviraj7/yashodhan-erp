@@ -34,8 +34,14 @@ import {
   POST as billingInvoicesPost,
 } from "@/app/api/billing/invoices/route";
 import { GET as billingInvoiceDetailGet } from "@/app/api/billing/invoices/[id]/route";
+import { POST as billingInvoiceRestorePost } from "@/app/api/billing/invoices/[id]/restore/route";
 import { POST as sizeSetsPost } from "@/app/api/size-sets/route";
 import { POST as productsPost } from "@/app/api/products/route";
+import {
+  GET as salesReturnsGet,
+  POST as salesReturnsPost,
+} from "@/app/api/sales-returns/route";
+import { GET as salesReturnableGet } from "@/app/api/sales-returns/returnable/route";
 import { PUT as settingsPut } from "@/app/api/settings/route";
 
 function setSessionForUser(user: {
@@ -1037,6 +1043,7 @@ describe("Wholesale Billing / POS Module", () => {
     expect(invBody.invoice.totalSetCount).toBe(4);
     expect(invBody.invoice.totalPieces).toBe(14); // 3 + 8 + 3
     expect(invBody.invoice.grossAmountPaise).toBe(426000); // 900 + 2400 + 960 = ₹4,260
+    expect(invBody.invoice.sizeSetLines[0].category).toBe("CASUAL");
 
     const blueL = await ProductVariant.findOne({
       productStyleId: createdBody.product._id,
@@ -1050,5 +1057,263 @@ describe("Wholesale Billing / POS Module", () => {
     }).lean();
     expect(blueL?.currentStock).toBe(6); // 10 - (2 sets * 2 L)
     expect(whiteM?.currentStock).toBe(9); // 10 - (1 set * 1 M)
+  });
+
+  it("records invoice-linked product returns (restockable + damaged), updates stock & ledger, and blocks over-returns", async () => {
+    const { admin, sizeSet, variants, customer } = await seedBillingContext();
+    setSessionForUser(admin);
+
+    await ShopSettings.updateOne(
+      { key: "DEFAULT" },
+      { $set: { gstEnabled: false, taxMode: "EXCLUSIVE", roundOffEnabled: true } }
+    );
+
+    // Sell 1 complete set (S:300, M:320, L:340, XL:360, XXL:380 => ₹1,700) on CREDIT
+    const invRes = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          invoiceDate: "2026-12-11",
+          sizeSetLines: [{ sizeSetId: sizeSet._id.toString(), setCount: 1 }],
+          paymentMode: "CREDIT",
+          amountReceived: 0,
+        }),
+      })
+    );
+    expect(invRes.status).toBe(201);
+    const invBody = await invRes.json();
+    const invoiceId = invBody.invoice._id;
+
+    // Check returnable items before return
+    const returnableBeforeRes = await salesReturnableGet(
+      new NextRequest(
+        `http://localhost/api/sales-returns/returnable?salesInvoiceId=${invoiceId}`
+      )
+    );
+    expect(returnableBeforeRes.status).toBe(200);
+    const returnableBefore = await returnableBeforeRes.json();
+    const itemM = returnableBefore.items.find(
+      (i: { productVariantId: string }) =>
+        i.productVariantId === variants.M._id.toString()
+    );
+    expect(itemM.soldQty).toBe(1);
+    expect(itemM.returnableQty).toBe(1);
+    expect(itemM.ratePerPiecePaise).toBe(32000);
+
+    // Return M (restockable, ₹320) and L (damaged/defective, ₹340) against invoice
+    const retRes = await salesReturnsPost(
+      new Request("http://localhost/api/sales-returns", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          salesInvoiceId: invoiceId,
+          returnDate: "2026-12-11",
+          refundMode: "ADJUST_BALANCE",
+          reason: "Size M exchange and L stitching defect",
+          items: [
+            {
+              productVariantId: variants.M._id.toString(),
+              returnedQty: 1,
+              restockable: true,
+            },
+            {
+              productVariantId: variants.L._id.toString(),
+              returnedQty: 1,
+              restockable: false,
+            },
+          ],
+        }),
+      })
+    );
+    expect(retRes.status).toBe(201);
+    const retBody = await retRes.json();
+    expect(retBody.salesReturn.returnNumber).toMatch(/^SRN-/);
+    expect(retBody.salesReturn.totalReturnedPieces).toBe(2);
+    expect(retBody.salesReturn.totalReturnPaise).toBe(66000); // 320 + 340 = ₹660
+    expect(retBody.customer.totalReturnedPaise).toBe(66000);
+    expect(retBody.customer.outstandingBalancePaise).toBe(604000); // 5000 opening + 1700 inv - 660 return = ₹6,040
+
+    // Verify M restocked (30 -> 29 after sale -> 30 after return), L stayed at 14 (defective bucket only)
+    const freshM = await ProductVariant.findById(variants.M._id).lean();
+    const freshL = await ProductVariant.findById(variants.L._id).lean();
+    expect(freshM?.currentStock).toBe(30);
+    expect(freshL?.currentStock).toBe(14);
+
+    // Verify DEFECTIVE stock movement was written for L
+    const defectiveMove = await StockMovement.findOne({
+      referenceId: retBody.salesReturn._id,
+      productVariantId: variants.L._id,
+    }).lean();
+    expect(defectiveMove?.stockBucket).toBe("DEFECTIVE");
+    expect(defectiveMove?.quantityDelta).toBe(1);
+
+    // Verify invoice balance & returnedAmountPaise updated
+    const freshInv = await SalesInvoice.findById(invoiceId).lean();
+    expect(freshInv?.returnedAmountPaise).toBe(66000);
+    expect(freshInv?.balanceDuePaise).toBe(104000);
+    expect(freshInv?.paymentStatus).toBe("PARTIAL");
+
+    // Verify return list endpoint includes SRN
+    const listRes = await salesReturnsGet(
+      new NextRequest(
+        `http://localhost/api/sales-returns?customerId=${customer._id.toString()}`
+      )
+    );
+    expect(listRes.status).toBe(200);
+    const listBody = await listRes.json();
+    expect(listBody.returns).toHaveLength(1);
+    expect(listBody.summary.totalReturnPaise).toBe(66000);
+
+    // Over-return M again must be blocked cleanly (400)
+    const overRes = await salesReturnsPost(
+      new Request("http://localhost/api/sales-returns", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          salesInvoiceId: invoiceId,
+          returnDate: "2026-12-11",
+          refundMode: "ADJUST_BALANCE",
+          reason: "Duplicate return attempt",
+          items: [
+            {
+              productVariantId: variants.M._id.toString(),
+              returnedQty: 1,
+              restockable: true,
+            },
+          ],
+        }),
+      })
+    );
+    expect(overRes.status).toBe(400);
+  });
+
+  it("supports direct product return with immediate cash refund without reducing credit balance twice", async () => {
+    const { admin, variants, customer } = await seedBillingContext();
+    setSessionForUser(admin);
+
+    await ShopSettings.updateOne(
+      { key: "DEFAULT" },
+      { $set: { gstEnabled: false, taxMode: "EXCLUSIVE", roundOffEnabled: true } }
+    );
+
+    const retRes = await salesReturnsPost(
+      new Request("http://localhost/api/sales-returns", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          returnDate: "2026-12-11",
+          refundMode: "CASH",
+          reason: "Direct cash refund return for 2 pcs size S",
+          items: [
+            {
+              productVariantId: variants.S._id.toString(),
+              returnedQty: 2,
+              restockable: true,
+            },
+          ],
+        }),
+      })
+    );
+    expect(retRes.status).toBe(201);
+    const retBody = await retRes.json();
+    expect(retBody.salesReturn.totalReturnPaise).toBe(60000); // 2 * 300 = ₹600
+    expect(retBody.customer.totalReturnedPaise).toBe(60000);
+    // Cash refund already paid back -> opening balance 500000 stays unchanged
+    expect(retBody.customer.outstandingBalancePaise).toBe(500000);
+
+    const freshS = await ProductVariant.findById(variants.S._id).lean();
+    expect(freshS?.currentStock).toBe(22); // 20 + 2 restocked
+  });
+
+  it("restores an issued bill from invoice history, restocks all variants, reverses receipt & ledger, and guards RBAC", async () => {
+    const { admin, staff, sizeSet, variants, customer } =
+      await seedBillingContext();
+    setSessionForUser(admin);
+
+    await ShopSettings.updateOne(
+      { key: "DEFAULT" },
+      { $set: { gstEnabled: false, taxMode: "EXCLUSIVE", roundOffEnabled: true } }
+    );
+
+    // Create a paid 2-set invoice (₹3,400, 10 shirts deducted: S/M/L/XL/XXL -2 each)
+    const invRes = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          invoiceDate: "2026-12-11",
+          sizeSetLines: [{ sizeSetId: sizeSet._id.toString(), setCount: 2 }],
+          paymentMode: "CASH",
+          amountReceived: 3400,
+        }),
+      })
+    );
+    expect(invRes.status).toBe(201);
+    const invBody = await invRes.json();
+    const invoiceId = invBody.invoice._id;
+    const receiptId = invBody.paymentReceipt._id;
+
+    // Staff without financial:modify cannot restore a posted invoice
+    setSessionForUser(staff);
+    const forbiddenRes = await billingInvoiceRestorePost(
+      new NextRequest(
+        `http://localhost/api/billing/invoices/${invoiceId}/restore`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ reason: "Staff check" }),
+        }
+      ),
+      { params: Promise.resolve({ id: invoiceId }) }
+    );
+    expect(forbiddenRes.status).toBe(403);
+
+    // Admin restores the bill -> stock restored, receipt reversed, customer ledger clean
+    setSessionForUser(admin);
+    const restoreRes = await billingInvoiceRestorePost(
+      new NextRequest(
+        `http://localhost/api/billing/invoices/${invoiceId}/restore`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ reason: "Testing bill restored" }),
+        }
+      ),
+      { params: Promise.resolve({ id: invoiceId }) }
+    );
+    expect(restoreRes.status).toBe(200);
+    const restoreBody = await restoreRes.json();
+    expect(restoreBody.invoice.status).toBe("CANCELLED");
+    expect(restoreBody.restoredPieces).toBe(10);
+    expect(restoreBody.reversedReceipts).toHaveLength(1);
+    expect(restoreBody.customer.totalInvoicedPaise).toBe(0);
+    expect(restoreBody.customer.totalPaidPaise).toBe(0);
+    expect(restoreBody.customer.outstandingBalancePaise).toBe(500000);
+
+    const freshM = await ProductVariant.findById(variants.M._id).lean();
+    expect(freshM?.currentStock).toBe(30); // Back to original 30 after 30 -> 28 -> 30
+
+    const freshReceipt = await PaymentReceipt.findById(receiptId).lean();
+    expect(freshReceipt?.status).toBe("REVERSED");
+
+    // Duplicate restore must fail cleanly (400)
+    const secondRes = await billingInvoiceRestorePost(
+      new NextRequest(
+        `http://localhost/api/billing/invoices/${invoiceId}/restore`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ reason: "Duplicate attempt" }),
+        }
+      ),
+      { params: Promise.resolve({ id: invoiceId }) }
+    );
+    expect(secondRes.status).toBe(400);
   });
 });

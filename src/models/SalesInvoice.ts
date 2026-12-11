@@ -54,6 +54,7 @@ export interface ISalesInvoiceSetLine {
   productStyleId: Types.ObjectId;
   styleCode: string;
   productName: string;
+  category?: string;
   hsnCode?: string;
   color: string;
   setName: string;
@@ -79,6 +80,7 @@ export interface ISalesInvoiceLooseLine {
   sku: string;
   styleCode: string;
   productName: string;
+  category?: string;
   hsnCode?: string;
   color: string;
   size: string;
@@ -192,6 +194,7 @@ const SalesInvoiceSetLineSchema = new Schema<ISalesInvoiceSetLine>(
     },
     styleCode: { type: String, required: true, trim: true, uppercase: true },
     productName: { type: String, required: true, trim: true },
+    category: { type: String, trim: true, default: "" },
     hsnCode: { type: String, trim: true, default: "6205" },
     color: { type: String, required: true, trim: true },
     setName: { type: String, required: true, trim: true },
@@ -263,6 +266,7 @@ const SalesInvoiceLooseLineSchema = new Schema<ISalesInvoiceLooseLine>(
     sku: { type: String, required: true, trim: true, uppercase: true },
     styleCode: { type: String, required: true, trim: true, uppercase: true },
     productName: { type: String, required: true, trim: true },
+    category: { type: String, trim: true, default: "" },
     hsnCode: { type: String, trim: true, default: "6205" },
     color: { type: String, required: true, trim: true },
     size: { type: String, required: true, trim: true, uppercase: true },

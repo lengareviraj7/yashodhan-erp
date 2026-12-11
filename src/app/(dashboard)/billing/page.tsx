@@ -4,6 +4,7 @@ import {
   getBillingBootstrapData,
   listSalesInvoices,
 } from "@/services/billing.service";
+import { listSalesReturns } from "@/services/sales-return.service";
 import { BillingClient } from "@/components/billing/billing-client";
 
 export const dynamic = "force-dynamic";
@@ -18,12 +19,16 @@ export default async function BillingPage({
 
   await dbConnect();
 
-  const [bootstrap, invoiceList] = await Promise.all([
+  const [bootstrap, invoiceList, returnList] = await Promise.all([
     getBillingBootstrapData({
       role: actor.role,
       customerId: customerId?.trim() || undefined,
     }),
     listSalesInvoices({
+      role: actor.role,
+      limit: 50,
+    }),
+    listSalesReturns({
       role: actor.role,
       limit: 50,
     }),
@@ -35,6 +40,8 @@ export default async function BillingPage({
       initialBootstrap={bootstrap}
       initialInvoices={invoiceList.invoices}
       initialSummary={invoiceList.summary}
+      initialReturns={returnList.returns}
+      initialReturnSummary={returnList.summary}
     />
   );
 }

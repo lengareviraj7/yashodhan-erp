@@ -2,6 +2,7 @@
 
 import React, { useEffect, useId, useMemo, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   CheckCircle2,
@@ -11,12 +12,15 @@ import {
   FileText,
   Printer,
   Receipt,
+  RotateCcw,
   ScrollText,
   UserCheck,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { StatusBadge } from "@/components/shared/status-badge";
+import { ReturnProductDialog } from "@/components/billing/return-product-dialog";
+import { RestoreInvoiceDialog } from "@/components/billing/restore-invoice-dialog";
 import {
   amountInWordsINR,
   formatDate,
@@ -40,7 +44,11 @@ interface InvoicePrintViewProps {
   autoPrint?: boolean;
   backHref?: string;
   backLabel?: string;
+  canReturn?: boolean;
+  canRestore?: boolean;
   onNewInvoice?: () => void;
+  onReturnRecorded?: () => void;
+  onRestored?: (updatedInvoice: SalesInvoiceDTO) => void;
 }
 
 function getPageCssRule(format: PrintFormatOption): string {
@@ -134,8 +142,15 @@ export function InvoicePrintView({
   autoPrint = false,
   backHref = "/billing",
   backLabel = "Back to Wholesale Billing",
+  canReturn = false,
+  canRestore = false,
   onNewInvoice,
+  onReturnRecorded,
+  onRestored,
 }: InvoicePrintViewProps) {
+  const router = useRouter();
+  const [returnOpen, setReturnOpen] = useState(false);
+  const [restoreOpen, setRestoreOpen] = useState(false);
   const settingsFmt = shopSettings.defaultPrintFormat;
   const fallbackFmt: PrintFormatOption =
     settingsFmt === "THERMAL_80" || settingsFmt === "A4"
@@ -249,18 +264,137 @@ export function InvoicePrintView({
   const isThermal = printFormat === "THERMAL_80";
   const isA5 = printFormat === "A5";
 
+  // Print lines never show colour — show category, unit piece price, set price, qty & total amount
+  const printSetLines = useMemo(() => {
+    type ConsolidatedSetLine = SalesInvoiceDTO["sizeSetLines"][number] & {
+      unitPriceLabel: string;
+      unitPriceCurrencyLabel: string;
+    };
+    const byKey = new Map<string, ConsolidatedSetLine>();
+
+    for (const line of invoice.sizeSetLines) {
+      const rates = Array.from(
+        new Set(
+          (line.variantBreakdown ?? [])
+            .map((vb) => vb.ratePerPiecePaise)
+            .filter((r) => Number.isFinite(r))
+        )
+      ).sort((a, b) => a - b);
+      const unitKey =
+        rates.length === 0
+          ? String(Math.round(line.setRatePaise / Math.max(1, line.piecesPerSet)))
+          : rates.length === 1
+            ? String(rates[0])
+            : `${rates[0]}-${rates[rates.length - 1]}`;
+      const unitPriceLabel =
+        rates.length === 0
+          ? formatPlainINR(
+              Math.round(line.setRatePaise / Math.max(1, line.piecesPerSet))
+            )
+          : rates.length === 1
+            ? formatPlainINR(rates[0])
+            : `${formatPlainINR(rates[0])}–${formatPlainINR(rates[rates.length - 1])}`;
+      const unitPriceCurrencyLabel =
+        rates.length === 0
+          ? formatPaiseINR(
+              Math.round(line.setRatePaise / Math.max(1, line.piecesPerSet))
+            )
+          : rates.length === 1
+            ? formatPaiseINR(rates[0])
+            : `${formatPaiseINR(rates[0])}–${formatPaiseINR(rates[rates.length - 1])}`;
+
+      const lineDiscPaise = line.lineDiscountPaise ?? line.discountPaise ?? 0;
+      const discBps =
+        line.grossAmountPaise > 0
+          ? Math.round((lineDiscPaise * 10000) / line.grossAmountPaise)
+          : 0;
+      const categoryLabel = line.category?.trim() || "Shirts";
+      const key = `${line.productStyleId}::${categoryLabel.toLowerCase()}::${line.setName.trim().toLowerCase()}::${unitKey}::${line.setRatePaise}::${line.gstRate}::${discBps}`;
+
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, {
+          ...line,
+          category: categoryLabel,
+          color: "",
+          variantBreakdown: (line.variantBreakdown ?? []).map((vb) => ({ ...vb })),
+          unitPriceLabel,
+          unitPriceCurrencyLabel,
+        });
+      } else {
+        existing.setCount += line.setCount;
+        existing.totalPieces += line.totalPieces;
+        existing.grossAmountPaise += line.grossAmountPaise;
+        existing.lineDiscountPaise += line.lineDiscountPaise;
+        existing.discountPaise += line.discountPaise;
+        existing.taxableAmountPaise += line.taxableAmountPaise;
+        existing.cgstPaise += line.cgstPaise;
+        existing.sgstPaise += line.sgstPaise;
+        existing.igstPaise += line.igstPaise;
+        existing.lineTotalPaise += line.lineTotalPaise;
+        for (const vb of line.variantBreakdown ?? []) {
+          const match = existing.variantBreakdown.find(
+            (e) => e.size.toUpperCase() === vb.size.toUpperCase()
+          );
+          if (match) {
+            match.totalQty += vb.totalQty;
+          } else {
+            existing.variantBreakdown.push({ ...vb });
+          }
+        }
+      }
+    }
+
+    return Array.from(byKey.values());
+  }, [invoice.sizeSetLines]);
+
+  const printLooseLines = useMemo(() => {
+    const byKey = new Map<string, SalesInvoiceDTO["looseLines"][number]>();
+    for (const line of invoice.looseLines) {
+      const lineDiscPaise = line.lineDiscountPaise ?? line.discountPaise ?? 0;
+      const discBps =
+        line.grossAmountPaise > 0
+          ? Math.round((lineDiscPaise * 10000) / line.grossAmountPaise)
+          : 0;
+      const categoryLabel = line.category?.trim() || "Shirts";
+      const key = `${line.productStyleId}::${categoryLabel.toLowerCase()}::${line.size.toUpperCase()}::${line.ratePerPiecePaise}::${line.gstRate}::${discBps}`;
+
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, {
+          ...line,
+          category: categoryLabel,
+          color: "",
+        });
+      } else {
+        existing.quantity += line.quantity;
+        existing.grossAmountPaise += line.grossAmountPaise;
+        existing.lineDiscountPaise += line.lineDiscountPaise;
+        existing.discountPaise += line.discountPaise;
+        existing.taxableAmountPaise += line.taxableAmountPaise;
+        existing.cgstPaise += line.cgstPaise;
+        existing.sgstPaise += line.sgstPaise;
+        existing.igstPaise += line.igstPaise;
+        existing.lineTotalPaise += line.lineTotalPaise;
+      }
+    }
+    return Array.from(byKey.values());
+  }, [invoice.looseLines]);
+
   const classicRows = useMemo(() => {
     const rows: Array<{
       key: string;
+      category: string;
       description: string;
+      unitRate: string;
+      setRate: string;
       qty: string;
-      rate: string;
       discPct: string;
       amount: string;
       amountPaise: number;
     }> = [];
 
-    invoice.sizeSetLines.forEach((line, idx) => {
+    printSetLines.forEach((line, idx) => {
       const sizesSummary = line.variantBreakdown
         .map((vb) => `${vb.size}×${vb.totalQty}`)
         .join(", ");
@@ -274,18 +408,21 @@ export function InvoicePrintView({
               .toFixed(1)
               .replace(/\.0$/, "")}%`
           : "";
+      const categoryLabel = line.category || "Shirts";
       rows.push({
         key: `classic-set-${line.sizeSetId}-${idx}`,
-        description: `${line.productName} (${line.styleCode}) - ${line.color} | ${line.setName}${sizesSummary ? ` [${sizesSummary}]` : ""}${gstSuffix}`,
+        category: categoryLabel,
+        description: `${categoryLabel} — ${line.productName} (${line.styleCode}) | ${line.setName}${sizesSummary ? ` [${sizesSummary}]` : ""}${gstSuffix}`,
+        unitRate: line.unitPriceLabel,
+        setRate: formatPlainINR(line.setRatePaise),
         qty: `${line.setCount} ${line.setCount === 1 ? "Set" : "Sets"} (${line.totalPieces} Pcs)`,
-        rate: formatPlainINR(line.setRatePaise),
         discPct,
         amount: formatPlainINR(lineNetPaise),
         amountPaise: lineNetPaise,
       });
     });
 
-    invoice.looseLines.forEach((line, idx) => {
+    printLooseLines.forEach((line, idx) => {
       const gstSuffix =
         invoice.gstEnabled && line.gstRate > 0 ? ` (GST ${line.gstRate}%)` : "";
       const lineDiscPaise = line.lineDiscountPaise ?? line.discountPaise ?? 0;
@@ -296,11 +433,14 @@ export function InvoicePrintView({
               .toFixed(1)
               .replace(/\.0$/, "")}%`
           : "";
+      const categoryLabel = line.category || "Shirts";
       rows.push({
         key: `classic-loose-${line.productVariantId}-${idx}`,
-        description: `${line.productName} (${line.styleCode}) - ${line.color} | Size ${line.size}${gstSuffix}`,
+        category: categoryLabel,
+        description: `${categoryLabel} — ${line.productName} (${line.styleCode}) | Loose Size ${line.size}${gstSuffix}`,
+        unitRate: formatPlainINR(line.ratePerPiecePaise),
+        setRate: "—",
         qty: `${line.quantity} Pcs`,
-        rate: formatPlainINR(line.ratePerPiecePaise),
         discPct,
         amount: formatPlainINR(lineNetPaise),
         amountPaise: lineNetPaise,
@@ -308,7 +448,7 @@ export function InvoicePrintView({
     });
 
     return rows;
-  }, [invoice]);
+  }, [printSetLines, printLooseLines, invoice.gstEnabled]);
 
   const classicSubtotalPaise = useMemo(
     () => classicRows.reduce((sum, r) => sum + r.amountPaise, 0),
@@ -562,6 +702,36 @@ export function InvoicePrintView({
                 </Button>
               ))}
 
+            {!isDedicatedPrintPage &&
+              canReturn &&
+              invoice.status === "ISSUED" && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setReturnOpen(true)}
+                  className="min-h-10"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                  Return Product
+                </Button>
+              )}
+
+            {!isDedicatedPrintPage &&
+              canRestore &&
+              invoice.status === "ISSUED" && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setRestoreOpen(true)}
+                  className="min-h-10 border-[#F1B8B6] text-[#A93532] hover:bg-[#FDEEEE]"
+                >
+                  <RotateCcw className="h-4 w-4" />
+                  Restore Bill
+                </Button>
+              )}
+
             {!isDedicatedPrintPage && (
               <Button
                 asChild
@@ -579,6 +749,34 @@ export function InvoicePrintView({
           </div>
         </div>
       </div>
+
+      {canReturn && !isDedicatedPrintPage && (
+        <ReturnProductDialog
+          open={returnOpen}
+          onOpenChange={setReturnOpen}
+          initialCustomerId={invoice.customerId}
+          initialCustomerName={invoice.customerName}
+          initialSalesInvoiceId={invoice._id}
+          initialInvoiceNumber={invoice.invoiceNumber}
+          lockCustomer
+          onRecorded={() => {
+            onReturnRecorded?.();
+            router.refresh();
+          }}
+        />
+      )}
+
+      {canRestore && !isDedicatedPrintPage && (
+        <RestoreInvoiceDialog
+          open={restoreOpen}
+          onOpenChange={setRestoreOpen}
+          invoice={invoice}
+          onRestored={(updated) => {
+            onRestored?.(updated);
+            router.refresh();
+          }}
+        />
+      )}
 
       {/* ================================================================= */}
       {/* PRINTABLE COMMERCIAL WHOLESALE INVOICE CANVAS                     */}
@@ -718,35 +916,39 @@ export function InvoicePrintView({
                 </div>
               </section>
 
-              {/* 6-Column Item Table (Dark Header, Zebra Rows, Minimum 16 Rows) */}
+              {/* 7-Column Item Table (Dark Header, Zebra Rows, Minimum 16 Rows; No Colour Shown) */}
               <section className="mt-3.5">
-                <table className="vf-invoice-table w-full table-fixed border-collapse border border-[#D1D5DB] text-[10.5px] print:text-[9.5px]">
+                <table className="vf-invoice-table w-full table-fixed border-collapse border border-[#D1D5DB] text-[10px] print:text-[9px]">
                   <colgroup>
-                    <col style={{ width: "6.5%" }} />
-                    <col style={{ width: "43.5%" }} />
-                    <col style={{ width: "13%" }} />
-                    <col style={{ width: "12%" }} />
-                    <col style={{ width: "10%" }} />
-                    <col style={{ width: "15%" }} />
+                    <col style={{ width: "5.5%" }} />
+                    <col style={{ width: "33.5%" }} />
+                    <col style={{ width: "11.5%" }} />
+                    <col style={{ width: "11.5%" }} />
+                    <col style={{ width: "14%" }} />
+                    <col style={{ width: "8.5%" }} />
+                    <col style={{ width: "15.5%" }} />
                   </colgroup>
                   <thead>
-                    <tr className="bg-[#212D3A] text-[9.5px] font-bold uppercase tracking-wider text-white">
-                      <th className="border border-[#334155] px-1.5 py-2 text-center">
+                    <tr className="bg-[#212D3A] text-[9px] font-bold uppercase tracking-wider text-white">
+                      <th className="border border-[#334155] px-1 py-2 text-center">
                         S.N.
                       </th>
-                      <th className="border border-[#334155] px-2 py-2 text-center leading-tight">
-                        DESCRIPTION OF GOODS / ARTICLE
+                      <th className="border border-[#334155] px-2 py-2 text-left leading-tight">
+                        CATEGORY &amp; DESCRIPTION
                       </th>
-                      <th className="border border-[#334155] px-1.5 py-2 text-center">
+                      <th className="border border-[#334155] px-1 py-2 text-right leading-tight">
+                        UNIT / PC (₹)
+                      </th>
+                      <th className="border border-[#334155] px-1 py-2 text-right leading-tight">
+                        SET PRICE (₹)
+                      </th>
+                      <th className="border border-[#334155] px-1 py-2 text-center">
                         QTY.
                       </th>
-                      <th className="border border-[#334155] px-1.5 py-2 text-center">
-                        RATE (₹)
-                      </th>
-                      <th className="border border-[#334155] px-1.5 py-2 text-center">
+                      <th className="border border-[#334155] px-1 py-2 text-center">
                         DISC. %
                       </th>
-                      <th className="border border-[#334155] px-1.5 py-2 text-center">
+                      <th className="border border-[#334155] px-1.5 py-2 text-right">
                         AMOUNT (₹)
                       </th>
                     </tr>
@@ -766,13 +968,16 @@ export function InvoicePrintView({
                           <td className="border border-[#D1D5DB] px-2 py-1.5 break-words font-medium text-[#111827] print:py-1">
                             {row ? row.description : "\u00A0"}
                           </td>
-                          <td className="border border-[#D1D5DB] px-1.5 py-1.5 text-center tabular-nums text-[#1F2937] print:py-1">
+                          <td className="border border-[#D1D5DB] px-1 py-1.5 text-right tabular-nums text-[#1F2937] print:py-1">
+                            {row ? row.unitRate : ""}
+                          </td>
+                          <td className="border border-[#D1D5DB] px-1 py-1.5 text-right tabular-nums text-[#1F2937] print:py-1">
+                            {row ? row.setRate : ""}
+                          </td>
+                          <td className="border border-[#D1D5DB] px-1 py-1.5 text-center tabular-nums text-[#1F2937] print:py-1">
                             {row ? row.qty : ""}
                           </td>
-                          <td className="border border-[#D1D5DB] px-1.5 py-1.5 text-right tabular-nums text-[#1F2937] print:py-1">
-                            {row ? row.rate : ""}
-                          </td>
-                          <td className="border border-[#D1D5DB] px-1.5 py-1.5 text-right tabular-nums text-[#1F2937] print:py-1">
+                          <td className="border border-[#D1D5DB] px-1 py-1.5 text-right tabular-nums text-[#1F2937] print:py-1">
                             {row ? row.discPct : ""}
                           </td>
                           <td className="border border-[#D1D5DB] px-1.5 py-1.5 text-right font-semibold tabular-nums text-[#111827] print:py-1">
@@ -1036,7 +1241,7 @@ export function InvoicePrintView({
               </div>
 
               <div className="divide-y divide-dashed divide-[#D6EAF8]">
-                {invoice.sizeSetLines.map((line, idx) => {
+                {printSetLines.map((line, idx) => {
                   const taxPaise =
                     line.cgstPaise + line.sgstPaise + line.igstPaise;
                   return (
@@ -1046,15 +1251,17 @@ export function InvoicePrintView({
                     >
                       <div className="flex items-start justify-between gap-1.5">
                         <p className="font-bold text-[#142230]">
-                          {idx + 1}. {line.productName} ({line.styleCode})
+                          {idx + 1}. {line.category} — {line.productName} ({line.styleCode})
                         </p>
                         <span className="shrink-0 font-bold tabular-nums">
                           {formatPaiseINR(line.lineTotalPaise)}
                         </span>
                       </div>
                       <p className="text-[10px] text-[#3B4D61]">
-                        {line.color} • {line.setName} •{" "}
-                        <strong>{line.setCount} sets</strong>
+                        {line.setName} •{" "}
+                        <strong>
+                          {line.setCount} {line.setCount === 1 ? "set" : "sets"}
+                        </strong>
                       </p>
                       <p className="mt-0.5 font-mono text-[9.5px] text-[#1B2634]">
                         Sizes:{" "}
@@ -1065,7 +1272,8 @@ export function InvoicePrintView({
                       </p>
                       <div className="mt-0.5 flex flex-wrap justify-between text-[9.5px] text-[#52657A] tabular-nums">
                         <span>
-                          Rate: {formatPaiseINR(line.setRatePaise)}/set
+                          Unit: {line.unitPriceCurrencyLabel}/pc • Set:{" "}
+                          {formatPaiseINR(line.setRatePaise)}/set
                         </span>
                         {line.discountPaise > 0 && (
                           <span>Disc: -{formatPaiseINR(line.discountPaise)}</span>
@@ -1080,8 +1288,8 @@ export function InvoicePrintView({
                   );
                 })}
 
-                {invoice.looseLines.map((line, idx) => {
-                  const rowNo = invoice.sizeSetLines.length + idx + 1;
+                {printLooseLines.map((line, idx) => {
+                  const rowNo = printSetLines.length + idx + 1;
                   const taxPaise =
                     line.cgstPaise + line.sgstPaise + line.igstPaise;
                   return (
@@ -1091,19 +1299,19 @@ export function InvoicePrintView({
                     >
                       <div className="flex items-start justify-between gap-1.5">
                         <p className="font-bold text-[#142230]">
-                          {rowNo}. {line.productName} ({line.styleCode})
+                          {rowNo}. {line.category} — {line.productName} ({line.styleCode})
                         </p>
                         <span className="shrink-0 font-bold tabular-nums">
                           {formatPaiseINR(line.lineTotalPaise)}
                         </span>
                       </div>
                       <p className="text-[10px] text-[#3B4D61]">
-                        {line.color} • Loose Size: <strong>{line.size}</strong>{" "}
-                        • {line.quantity} pcs
+                        Loose Size: <strong>{line.size}</strong> •{" "}
+                        {line.quantity} pcs
                       </p>
                       <div className="mt-0.5 flex flex-wrap justify-between text-[9.5px] text-[#52657A] tabular-nums">
                         <span>
-                          Rate: {formatPaiseINR(line.ratePerPiecePaise)}/pc
+                          Unit: {formatPaiseINR(line.ratePerPiecePaise)}/pc
                         </span>
                         {line.discountPaise > 0 && (
                           <span>Disc: -{formatPaiseINR(line.discountPaise)}</span>
@@ -1547,7 +1755,7 @@ export function InvoicePrintView({
                         Style Code
                       </th>
                       <th className="border-r border-[#D6EAF8] px-1 py-1.5">
-                        Colour
+                        Category
                       </th>
                       <th className="border-r border-[#D6EAF8] px-1.5 py-1.5">
                         Size Details
@@ -1559,7 +1767,7 @@ export function InvoicePrintView({
                         Total Pcs
                       </th>
                       <th className="border-r border-[#D6EAF8] px-1 py-1.5 text-right">
-                        Rate
+                        Unit / Set Rate
                       </th>
                       <th className="border-r border-[#D6EAF8] px-1 py-1.5 text-right">
                         Disc.
@@ -1571,7 +1779,7 @@ export function InvoicePrintView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#D6EAF8]">
-                    {invoice.sizeSetLines.map((line, idx) => {
+                    {printSetLines.map((line, idx) => {
                       const taxPaise =
                         line.cgstPaise + line.sgstPaise + line.igstPaise;
                       return (
@@ -1596,11 +1804,11 @@ export function InvoicePrintView({
                             {line.styleCode}
                           </td>
                           <td className="border-r border-[#E4ECF2] px-1 py-1.5 break-words font-medium text-[#142230]">
-                            {line.color}
+                            {line.category}
                           </td>
                           <td className="border-r border-[#E4ECF2] px-1.5 py-1.5">
                             <p className="font-semibold text-[#1B679D]">
-                              {line.productName} {line.color} — {line.setCount}{" "}
+                              {line.productName} — {line.setCount}{" "}
                               {line.setCount === 1 ? "set" : "sets"}
                             </p>
                             <p className="text-[#52657A]">
@@ -1632,9 +1840,14 @@ export function InvoicePrintView({
                             {line.totalPieces}
                           </td>
                           <td className="border-r border-[#E4ECF2] px-1 py-1.5 text-right tabular-nums text-[#243447]">
-                            <span>{formatPaiseINR(line.setRatePaise)}</span>
+                            <span className="font-semibold">
+                              {formatPaiseINR(line.setRatePaise)}
+                            </span>
                             <span className="block text-[6.8px] text-[#52657A]">
                               /set
+                            </span>
+                            <span className="block text-[6.8px] text-[#1B679D]">
+                              {line.unitPriceCurrencyLabel}/pc
                             </span>
                           </td>
                           <td className="border-r border-[#E4ECF2] px-1 py-1.5 text-right tabular-nums text-[#52657A]">
@@ -1655,8 +1868,8 @@ export function InvoicePrintView({
                       );
                     })}
 
-                    {invoice.looseLines.map((line, idx) => {
-                      const rowNo = invoice.sizeSetLines.length + idx + 1;
+                    {printLooseLines.map((line, idx) => {
+                      const rowNo = printSetLines.length + idx + 1;
                       const taxPaise =
                         line.cgstPaise + line.sgstPaise + line.igstPaise;
                       return (
@@ -1681,7 +1894,7 @@ export function InvoicePrintView({
                             {line.styleCode}
                           </td>
                           <td className="border-r border-[#E4ECF2] px-1 py-1.5 break-words font-medium text-[#142230]">
-                            {line.color}
+                            {line.category}
                           </td>
                           <td className="border-r border-[#E4ECF2] px-1.5 py-1.5">
                             <p className="font-semibold text-[#142230]">
@@ -1689,9 +1902,6 @@ export function InvoicePrintView({
                               <span className="rounded border border-[#D6EAF8] bg-[#F8FCFF] px-1 font-mono">
                                 {line.size}: {line.quantity}
                               </span>
-                            </p>
-                            <p className="mt-0.5 font-mono text-[7px] text-[#52657A] break-all">
-                              SKU: {line.sku}
                             </p>
                             <p className="font-semibold text-[#142230]">
                               Total = {line.quantity}{" "}

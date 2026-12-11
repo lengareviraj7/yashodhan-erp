@@ -580,3 +580,53 @@ export const billingCreateInvoiceSchema = z
       path: ["sizeSetLines"],
     }
   );
+
+export const salesReturnRefundModeEnum = z.enum([
+  "ADJUST_BALANCE",
+  "CASH",
+  "UPI",
+  "BANK_TRANSFER",
+]);
+
+export const salesReturnItemInputSchema = z.object({
+  productVariantId: objectIdSchema,
+  returnedQty: z
+    .number()
+    .int()
+    .min(1, "Return quantity must be at least 1")
+    .max(50000),
+  restockable: z.boolean().optional().default(true),
+  ratePerPiece: z.number().min(0).max(10000000).optional(),
+  gstRate: gstSlabSchema.optional(),
+});
+
+export const salesReturnCreateSchema = z
+  .object({
+    customerId: objectIdSchema.optional(),
+    salesInvoiceId: objectIdSchema.optional(),
+    returnDate: z.string().min(1, "Return date is required"),
+    refundMode: salesReturnRefundModeEnum.optional().default("ADJUST_BALANCE"),
+    reason: z
+      .string()
+      .trim()
+      .min(2, "Enter a reason for the product return")
+      .max(300),
+    isInterState: z.boolean().optional(),
+    items: z
+      .array(salesReturnItemInputSchema)
+      .min(1, "Select at least one product to return"),
+  })
+  .refine((data) => Boolean(data.salesInvoiceId || data.customerId), {
+    message: "Select an invoice or customer for the return",
+    path: ["customerId"],
+  });
+
+export const billingRestoreInvoiceSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(2, "Enter a reason to restore this bill")
+    .max(300)
+    .optional()
+    .default("Test / mistaken bill restored"),
+});

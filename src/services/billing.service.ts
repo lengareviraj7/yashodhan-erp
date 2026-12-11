@@ -38,6 +38,7 @@ import {
   type IPaymentReceipt,
   type ReceiptPaymentMode,
 } from "@/models/PaymentReceipt";
+import { SalesReturn } from "@/models/SalesReturn";
 import { CustomerLedgerEntry } from "@/models/CustomerLedgerEntry";
 import { StockMovement } from "@/models/StockMovement";
 import { recordAuditLog } from "@/models/AuditLog";
@@ -186,6 +187,7 @@ export interface SalesInvoiceDTO {
     productStyleId: string;
     styleCode: string;
     productName: string;
+    category: string;
     hsnCode?: string;
     color: string;
     setName: string;
@@ -218,6 +220,7 @@ export interface SalesInvoiceDTO {
     sku: string;
     styleCode: string;
     productName: string;
+    category: string;
     hsnCode?: string;
     color: string;
     size: string;
@@ -328,6 +331,7 @@ export function serializeSalesInvoice(
     customerState?: string;
     customerStateCode?: string;
     paymentReceiptNumber?: string | null;
+    categoryByStyleId?: Map<string, string>;
   }
 ): SalesInvoiceDTO {
   const canViewCost = hasPermission(role, "products:cost");
@@ -382,6 +386,10 @@ export function serializeSalesInvoice(
       productStyleId: s.productStyleId.toString(),
       styleCode: s.styleCode,
       productName: s.productName,
+      category:
+        s.category ||
+        extras?.categoryByStyleId?.get(s.productStyleId.toString()) ||
+        "",
       hsnCode: s.hsnCode || "6205",
       color: s.color,
       setName: s.setName,
@@ -421,6 +429,10 @@ export function serializeSalesInvoice(
         sku: l.sku,
         styleCode: l.styleCode,
         productName: l.productName,
+        category:
+          l.category ||
+          extras?.categoryByStyleId?.get(l.productStyleId.toString()) ||
+          "",
         hsnCode: l.hsnCode || "6205",
         color: l.color,
         size: l.size,
@@ -795,6 +807,32 @@ export interface ListSalesInvoicesParams {
   limit?: number;
 }
 
+async function resolveMissingStyleCategories(
+  invoices: ISalesInvoice[]
+): Promise<Map<string, string>> {
+  const missingIds = new Set<string>();
+  for (const inv of invoices) {
+    for (const sl of inv.sizeSetLines ?? []) {
+      if (!sl.category) missingIds.add(sl.productStyleId.toString());
+    }
+    for (const ll of inv.looseLines ?? []) {
+      if (!ll.category) missingIds.add(ll.productStyleId.toString());
+    }
+  }
+  const map = new Map<string, string>();
+  if (missingIds.size === 0) return map;
+
+  const styles = await ProductStyle.find({
+    _id: { $in: Array.from(missingIds).map((id) => new Types.ObjectId(id)) },
+  })
+    .select("category")
+    .lean();
+  for (const st of styles) {
+    map.set(st._id.toString(), st.category || "");
+  }
+  return map;
+}
+
 export async function listSalesInvoices(
   params: ListSalesInvoicesParams
 ): Promise<{
@@ -864,8 +902,13 @@ export async function listSalesInvoices(
     .limit(limit)
     .lean();
 
+  const categoryByStyleId = await resolveMissingStyleCategories(
+    docs as ISalesInvoice[]
+  );
   const invoices = docs.map((doc) =>
-    serializeSalesInvoice(doc as ISalesInvoice, params.role)
+    serializeSalesInvoice(doc as ISalesInvoice, params.role, {
+      categoryByStyleId,
+    })
   );
 
   const issuedDocs = docs.filter((d) => d.status === "ISSUED");
@@ -903,11 +946,12 @@ export async function getSalesInvoiceDetail(
     throw new ApiError(404, "Sales invoice not found");
   }
 
-  const [customerDoc, receiptDoc] = await Promise.all([
+  const [customerDoc, receiptDoc, categoryByStyleId] = await Promise.all([
     Customer.findById(inv.customerId).lean(),
     inv.paymentReceiptId
       ? PaymentReceipt.findById(inv.paymentReceiptId).lean()
       : Promise.resolve(null),
+    resolveMissingStyleCategories([inv as ISalesInvoice]),
   ]);
 
   const liveHeader = serializeBillingShopHeader(settings);
@@ -949,6 +993,7 @@ export async function getSalesInvoiceDetail(
       customerState: inv.customerState || customerDoc?.state,
       customerStateCode: inv.customerStateCode || customerDoc?.stateCode,
       paymentReceiptNumber: receiptDoc?.receiptNumber ?? null,
+      categoryByStyleId,
     }),
     customer: customerDoc ? serializeCustomer(customerDoc) : null,
     paymentReceipt: receiptDoc
@@ -1514,8 +1559,10 @@ export async function createWholesaleInvoice(params: {
     "";
 
   const hsnByStyleId = new Map<string, string>();
+  const categoryByStyleId = new Map<string, string>();
   for (const [sid, st] of styleCache.entries()) {
     hsnByStyleId.set(sid, st.hsnCode || "6205");
+    categoryByStyleId.set(sid, st.category || "");
   }
 
   // 8. Save SalesInvoice snapshot (immutable customer, seller, line product/size/price snapshot)
@@ -1569,6 +1616,7 @@ export async function createWholesaleInvoice(params: {
           productStyleId: new Types.ObjectId(sl.productStyleId),
           styleCode: sl.styleCode,
           productName: sl.productName,
+          category: categoryByStyleId.get(sl.productStyleId) || "",
           hsnCode: hsnByStyleId.get(sl.productStyleId) || "6205",
           color: sl.color,
           setName: sl.setName,
@@ -1601,6 +1649,7 @@ export async function createWholesaleInvoice(params: {
           sku: ll.sku,
           styleCode: ll.styleCode,
           productName: ll.productName,
+          category: categoryByStyleId.get(ll.productStyleId) || "",
           hsnCode: hsnByStyleId.get(ll.productStyleId) || "6205",
           color: ll.color,
           size: ll.size,
@@ -1827,11 +1876,280 @@ export async function createWholesaleInvoice(params: {
       customerDistrict: updatedCustomer.district,
       customerAddress: updatedCustomer.address,
       paymentReceiptNumber: createdReceipt?.receiptNumber ?? null,
+      categoryByStyleId,
     }),
     customer: serializeCustomer(updatedCustomer),
     paymentReceipt: createdReceipt
       ? serializePaymentReceipt(createdReceipt)
       : null,
     deduplicated: false,
+  };
+}
+
+export async function restoreSalesInvoice(params: {
+  invoiceId: string;
+  reason?: string;
+  actor: { id: string; username: string; name: string; role: UserRole };
+  session: ClientSession;
+}): Promise<{
+  invoice: SalesInvoiceDTO;
+  customer: CustomerDTO;
+  restoredPieces: number;
+  reversedReceipts: string[];
+}> {
+  const { invoiceId, actor, session } = params;
+  if (!Types.ObjectId.isValid(invoiceId)) {
+    throw new ApiError(400, "Invalid invoice ID");
+  }
+
+  const actorId = new Types.ObjectId(actor.id);
+  const cleanReason =
+    (params.reason ?? "").trim() || "Test / mistaken bill restored";
+
+  const invoice = await SalesInvoice.findById(invoiceId).session(session);
+  if (!invoice) {
+    throw new ApiError(404, "Sales invoice not found");
+  }
+  if (invoice.status === "CANCELLED") {
+    throw new ApiError(400, `Invoice ${invoice.invoiceNumber} is already restored`);
+  }
+
+  const postedReturnsCount = await SalesReturn.countDocuments({
+    salesInvoiceId: invoice._id,
+    status: "POSTED",
+  }).session(session);
+  if (postedReturnsCount > 0) {
+    throw new ApiError(
+      400,
+      `Invoice ${invoice.invoiceNumber} already has ${postedReturnsCount} posted product return(s) and cannot be fully restored`
+    );
+  }
+
+  const customer = await Customer.findOne({
+    _id: invoice.customerId,
+    isDeleted: false,
+  }).session(session);
+  if (!customer) {
+    throw new ApiError(404, "Linked customer account not found");
+  }
+
+  // 1. Aggregate sold pieces by variant across Size Sets + Loose lines and restore stock
+  const restoreByVariant = new Map<
+    string,
+    {
+      variantId: string;
+      productStyleId: Types.ObjectId;
+      sku: string;
+      color: string;
+      size: string;
+      qty: number;
+      unitCostPaise: number;
+    }
+  >();
+
+  for (const sl of invoice.sizeSetLines ?? []) {
+    for (const vb of sl.variantBreakdown ?? []) {
+      const id = vb.productVariantId.toString();
+      const prev = restoreByVariant.get(id);
+      if (prev) {
+        prev.qty += vb.totalQty;
+      } else {
+        restoreByVariant.set(id, {
+          variantId: id,
+          productStyleId: sl.productStyleId,
+          sku: vb.sku,
+          color: sl.color,
+          size: vb.size,
+          qty: vb.totalQty,
+          unitCostPaise: vb.costPerPiecePaise ?? 0,
+        });
+      }
+    }
+  }
+
+  for (const ll of invoice.looseLines ?? []) {
+    const id = ll.productVariantId.toString();
+    const prev = restoreByVariant.get(id);
+    if (prev) {
+      prev.qty += ll.quantity;
+    } else {
+      restoreByVariant.set(id, {
+        variantId: id,
+        productStyleId: ll.productStyleId,
+        sku: ll.sku,
+        color: ll.color,
+        size: ll.size,
+        qty: ll.quantity,
+        unitCostPaise: ll.costPerPiecePaise ?? 0,
+      });
+    }
+  }
+
+  let restoredPieces = 0;
+  for (const entry of restoreByVariant.values()) {
+    const updatedVariant = await ProductVariant.findOneAndUpdate(
+      { _id: entry.variantId, isDeleted: false },
+      { $inc: { currentStock: entry.qty } },
+      { returnDocument: "after", session }
+    );
+    if (!updatedVariant) {
+      throw new ApiError(
+        404,
+        `Variant ${entry.sku} not found while restoring stock`
+      );
+    }
+    restoredPieces += entry.qty;
+
+    await StockMovement.create(
+      [
+        {
+          itemType: "FINISHED_GOOD",
+          stockBucket: "SELLABLE",
+          productStyleId: entry.productStyleId,
+          productVariantId: updatedVariant._id,
+          color: entry.color,
+          size: entry.size,
+          skuLabel: entry.sku,
+          movementType: "ADJUSTMENT_IN",
+          quantityDelta: entry.qty,
+          balanceAfter: updatedVariant.currentStock,
+          unit: "PIECE",
+          unitCostPaise: entry.unitCostPaise,
+          totalValuePaise: entry.qty * entry.unitCostPaise,
+          referenceType: "SALES_INVOICE",
+          referenceId: invoice._id,
+          referenceNumber: invoice.invoiceNumber,
+          notes: `Restored ${entry.qty} pc(s) from cancelled bill ${invoice.invoiceNumber} — ${cleanReason}`,
+          createdBy: actorId,
+          createdByName: actor.name,
+        },
+      ],
+      { session }
+    );
+  }
+
+  // 2. Reverse or unlink PaymentReceipts allocated to this invoice
+  const linkedReceipts = await PaymentReceipt.find({
+    status: "POSTED",
+    "allocations.salesInvoiceId": invoice._id,
+  }).session(session);
+
+  const reversedReceipts: string[] = [];
+  const now = new Date();
+  for (const receipt of linkedReceipts) {
+    const matchingAlloc = (receipt.allocations ?? []).filter(
+      (a) => a.salesInvoiceId.toString() === invoice._id.toString()
+    );
+    const matchingTotal = matchingAlloc.reduce(
+      (sum, a) => sum + a.allocatedPaise,
+      0
+    );
+    const otherAllocs = (receipt.allocations ?? []).filter(
+      (a) => a.salesInvoiceId.toString() !== invoice._id.toString()
+    );
+
+    if (otherAllocs.length === 0 && (receipt.unallocatedPaise || 0) === 0) {
+      receipt.status = "REVERSED";
+      receipt.reversedAt = now;
+      receipt.reversedBy = actorId;
+      receipt.reversalReason = `Invoice ${invoice.invoiceNumber} restored: ${cleanReason}`;
+      await receipt.save({ session });
+      reversedReceipts.push(receipt.receiptNumber);
+
+      await CustomerLedgerEntry.create(
+        [
+          {
+            customerId: customer._id,
+            entryDate: now,
+            entryType: "REVERSAL",
+            debitPaise: receipt.amountPaise,
+            creditPaise: 0,
+            runningBalancePaise: customer.outstandingBalancePaise + receipt.amountPaise,
+            paymentMode: receipt.paymentMode,
+            referenceType: "PAYMENT_RECEIPT",
+            referenceId: receipt._id,
+            referenceNumber: receipt.receiptNumber,
+            description: `Reversed receipt ${receipt.receiptNumber} (invoice ${invoice.invoiceNumber} restored)`,
+            createdBy: actorId,
+          },
+        ],
+        { session }
+      );
+    } else {
+      receipt.allocations = otherAllocs;
+      receipt.unallocatedPaise = (receipt.unallocatedPaise || 0) + matchingTotal;
+      await receipt.save({ session });
+    }
+  }
+
+  // 3. Cancel invoice and post invoice reversal credit entry
+  invoice.status = "CANCELLED";
+  invoice.cancelledAt = now;
+  invoice.cancelledBy = actorId;
+  invoice.cancelReason = cleanReason;
+  invoice.paidAmountPaise = 0;
+  invoice.balanceDuePaise = 0;
+  await invoice.save({ session });
+
+  await CustomerLedgerEntry.create(
+    [
+      {
+        customerId: customer._id,
+        entryDate: now,
+        entryType: "REVERSAL",
+        debitPaise: 0,
+        creditPaise: invoice.grandTotalPaise,
+        runningBalancePaise: Math.max(
+          0,
+          customer.outstandingBalancePaise - invoice.grandTotalPaise
+        ),
+        referenceType: "SALES_INVOICE",
+        referenceId: invoice._id,
+        referenceNumber: invoice.invoiceNumber,
+        description: `Restored / cancelled invoice ${invoice.invoiceNumber} (${restoredPieces} pcs restocked) — ${cleanReason}`,
+        createdBy: actorId,
+      },
+    ],
+    { session }
+  );
+
+  const updatedCustomer = await recalculateCustomerLedger(
+    customer._id,
+    session,
+    actorId
+  );
+
+  const categoryByStyleId = await resolveMissingStyleCategories([invoice]);
+
+  await recordAuditLog(
+    {
+      actor,
+      action: "INVOICE_RESTORED",
+      entityType: "SALES_INVOICE",
+      entityId: invoice._id.toString(),
+      entityLabel: `${invoice.invoiceNumber} (${customer.shopName})`,
+      summary: `Restored & cancelled bill ${invoice.invoiceNumber} (${restoredPieces} pcs back to stock, ${formatPaiseINR(invoice.grandTotalPaise)} reversed)`,
+      afterSnapshot: {
+        invoiceNumber: invoice.invoiceNumber,
+        status: invoice.status,
+        restoredPieces,
+        reversedReceipts,
+        cancelReason: cleanReason,
+      },
+    },
+    session
+  );
+
+  return {
+    invoice: serializeSalesInvoice(invoice, actor.role, {
+      customerCode: updatedCustomer.customerCode,
+      customerOwnerName: updatedCustomer.ownerName,
+      customerDistrict: updatedCustomer.district,
+      customerAddress: updatedCustomer.address,
+      categoryByStyleId,
+    }),
+    customer: serializeCustomer(updatedCustomer),
+    restoredPieces,
+    reversedReceipts,
   };
 }

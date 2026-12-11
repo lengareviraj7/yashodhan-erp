@@ -1,6 +1,7 @@
 import { notFound } from "next/navigation";
 import { dbConnect } from "@/lib/db";
 import { requirePagePermission } from "@/lib/auth-guards";
+import { hasPermission } from "@/lib/auth/permissions";
 import { ApiError } from "@/lib/errors";
 import { getSalesInvoiceDetail } from "@/services/billing.service";
 import { normalizePrintFormat } from "@/lib/format";
@@ -44,6 +45,8 @@ export default async function InvoiceDetailPage({
       shopSettings={detail.shopSettings}
       initialFormat={initialFormat}
       autoPrint={print === "1" || print === "true"}
+      canReturn={hasPermission(actor.role, "billing:create")}
+      canRestore={hasPermission(actor.role, "financial:modify")}
     />
   );
 }

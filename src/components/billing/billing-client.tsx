@@ -14,6 +14,7 @@ import {
   Plus,
   Printer,
   Receipt,
+  RotateCcw,
   Search,
   Shirt,
   ShoppingCart,
@@ -34,6 +35,8 @@ import { StatusBadge } from "@/components/shared/status-badge";
 import { EmptyState } from "@/components/shared/empty-state";
 import { CustomerFormDialog } from "@/components/customers/customer-form-dialog";
 import { InvoicePrintView } from "@/components/billing/invoice-print-view";
+import { ReturnProductDialog } from "@/components/billing/return-product-dialog";
+import { RestoreInvoiceDialog } from "@/components/billing/restore-invoice-dialog";
 import {
   calculateWholesaleInvoicePaise,
   type BillingDiscountType,
@@ -54,6 +57,7 @@ import type {
   BillingCustomerOptionDTO,
   SalesInvoiceDTO,
 } from "@/services/billing.service";
+import type { SalesReturnDTO } from "@/services/sales-return.service";
 
 interface BillingClientProps {
   userRole: UserRole;
@@ -65,6 +69,12 @@ interface BillingClientProps {
     totalCollectedPaise: number;
     totalPendingPaise: number;
     totalPieces: number;
+  };
+  initialReturns?: SalesReturnDTO[];
+  initialReturnSummary?: {
+    totalReturns: number;
+    totalReturnedPieces: number;
+    totalReturnPaise: number;
   };
 }
 
@@ -130,14 +140,34 @@ export function BillingClient({
   initialBootstrap,
   initialInvoices,
   initialSummary,
+  initialReturns = [],
+  initialReturnSummary = {
+    totalReturns: 0,
+    totalReturnedPieces: 0,
+    totalReturnPaise: 0,
+  },
 }: BillingClientProps) {
   const { toast } = useToast();
   const canCreateBill = hasPermission(userRole, "billing:create");
   const canManageCustomers = hasPermission(userRole, "customers:manage");
+  const canRestoreBill = hasPermission(userRole, "financial:modify");
 
   const [bootstrap, setBootstrap] = useState<BillingBootstrapDTO>(initialBootstrap);
   const [invoices, setInvoices] = useState<SalesInvoiceDTO[]>(initialInvoices);
   const [invoiceSummary, setInvoiceSummary] = useState(initialSummary);
+  const [salesReturns, setSalesReturns] =
+    useState<SalesReturnDTO[]>(initialReturns);
+  const [returnSummary, setReturnSummary] = useState(initialReturnSummary);
+  const [returnOpen, setReturnOpen] = useState(false);
+  const [restoreTarget, setRestoreTarget] = useState<SalesInvoiceDTO | null>(
+    null
+  );
+  const [returnPrefill, setReturnPrefill] = useState<{
+    customerId?: string;
+    customerName?: string;
+    salesInvoiceId?: string;
+    invoiceNumber?: string;
+  }>({});
 
   const [activeTab, setActiveTab] = useState<string>(
     canCreateBill ? "pos" : "history"
@@ -1109,12 +1139,13 @@ export function BillingClient({
   }
 
   async function refreshBootstrapAndHistory(preferCustomerId?: string) {
-    const [bootRes, invRes] = await Promise.all([
+    const [bootRes, invRes, retRes] = await Promise.all([
       fetch(
         `/api/billing/bootstrap${preferCustomerId ? `?customerId=${preferCustomerId}` : ""}`,
         { cache: "no-store" }
       ),
       fetch(`/api/billing/invoices?limit=50`, { cache: "no-store" }),
+      fetch(`/api/sales-returns?limit=50`, { cache: "no-store" }),
     ]);
     if (bootRes.ok) {
       const bootData = (await bootRes.json()) as BillingBootstrapDTO;
@@ -1129,6 +1160,21 @@ export function BillingClient({
       setInvoices(invData.invoices ?? []);
       if (invData.summary) setInvoiceSummary(invData.summary);
     }
+    if (retRes.ok) {
+      const retData = await retRes.json();
+      setSalesReturns(retData.returns ?? []);
+      if (retData.summary) setReturnSummary(retData.summary);
+    }
+  }
+
+  function openReturnModal(opts?: {
+    customerId?: string;
+    customerName?: string;
+    salesInvoiceId?: string;
+    invoiceNumber?: string;
+  }) {
+    setReturnPrefill(opts ?? {});
+    setReturnOpen(true);
   }
 
   async function handleSaveInvoice() {
@@ -1389,7 +1435,14 @@ export function BillingClient({
         invoice={confirmedInvoice}
         shopSettings={bootstrap.shopSettings}
         isConfirmation
+        canReturn={canCreateBill}
+        canRestore={canRestoreBill}
         onNewInvoice={handleStartNewInvoice}
+        onReturnRecorded={() => void refreshBootstrapAndHistory()}
+        onRestored={(updated) => {
+          setConfirmedInvoice(updated);
+          void refreshBootstrapAndHistory();
+        }}
       />
     );
   }
@@ -1402,7 +1455,7 @@ export function BillingClient({
         className="min-w-0 space-y-4"
       >
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <TabsList className="grid h-auto w-full grid-cols-2 gap-1 rounded-xl border border-[#E4ECF2] bg-white p-1 sm:inline-flex sm:w-auto">
+          <TabsList className="grid h-auto w-full grid-cols-3 gap-1 rounded-xl border border-[#E4ECF2] bg-white p-1 sm:inline-flex sm:w-auto">
             {canCreateBill && (
               <TabsTrigger value="pos" className="min-h-10 gap-1.5 text-xs sm:text-sm">
                 <FilePlus2 className="h-4 w-4 shrink-0" />
@@ -1416,9 +1469,16 @@ export function BillingClient({
                 {invoices.length}
               </Badge>
             </TabsTrigger>
+            <TabsTrigger value="returns" className="min-h-10 gap-1.5 text-xs sm:text-sm">
+              <RotateCcw className="h-4 w-4 shrink-0" />
+              <span>Product Returns</span>
+              <Badge variant="secondary" className="ml-0.5 text-[11px]">
+                {salesReturns.length}
+              </Badge>
+            </TabsTrigger>
           </TabsList>
 
-          {activeTab === "pos" && (
+          {activeTab === "pos" ? (
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <Badge variant="outline" className="font-mono text-xs">
                 Next Ref: {bootstrap.nextInvoicePreviewNumber}
@@ -1433,7 +1493,32 @@ export function BillingClient({
                   ? `GST ${bootstrap.shopSettings.taxMode === "INCLUSIVE" ? "Inclusive" : "Exclusive"} • ${isInterState ? "IGST" : "CGST + SGST"}`
                   : "GST Disabled"}
               </Badge>
+              {canCreateBill && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => openReturnModal()}
+                  className="h-8 bg-white text-xs"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Return Product
+                </Button>
+              )}
             </div>
+          ) : (
+            canCreateBill && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => openReturnModal()}
+                className="h-9 bg-white text-xs"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Return Product
+              </Button>
+            )
           )}
         </div>
 
@@ -3453,6 +3538,37 @@ export function BillingClient({
                               Invoice Detail
                             </Link>
                           </Button>
+                          {canCreateBill && inv.status === "ISSUED" && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() =>
+                                openReturnModal({
+                                  customerId: inv.customerId,
+                                  customerName: inv.customerName,
+                                  salesInvoiceId: inv._id,
+                                  invoiceNumber: inv.invoiceNumber,
+                                })
+                              }
+                              className={canRestoreBill ? "" : "col-span-2"}
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              Return Product
+                            </Button>
+                          )}
+                          {canRestoreBill && inv.status === "ISSUED" && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setRestoreTarget(inv)}
+                              className="border-[#F1B8B6] text-[#A93532] hover:bg-[#FDEEEE]"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              Restore Bill
+                            </Button>
+                          )}
                         </div>
                       </div>
                     ))}
@@ -3550,12 +3666,44 @@ export function BillingClient({
                               />
                             </td>
                             <td className="whitespace-nowrap px-3 py-2.5 text-right">
-                              <Button asChild size="sm" variant="outline">
-                                <Link href={`/print/invoices/${inv._id}`}>
-                                  <Printer className="h-3.5 w-3.5" />
-                                  Print
-                                </Link>
-                              </Button>
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                {canCreateBill && inv.status === "ISSUED" && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() =>
+                                      openReturnModal({
+                                        customerId: inv.customerId,
+                                        customerName: inv.customerName,
+                                        salesInvoiceId: inv._id,
+                                        invoiceNumber: inv.invoiceNumber,
+                                      })
+                                    }
+                                  >
+                                    <RotateCcw className="h-3.5 w-3.5" />
+                                    Return
+                                  </Button>
+                                )}
+                                {canRestoreBill && inv.status === "ISSUED" && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => setRestoreTarget(inv)}
+                                    className="border-[#F1B8B6] text-[#A93532] hover:bg-[#FDEEEE]"
+                                  >
+                                    <RotateCcw className="h-3.5 w-3.5" />
+                                    Restore
+                                  </Button>
+                                )}
+                                <Button asChild size="sm" variant="outline">
+                                  <Link href={`/print/invoices/${inv._id}`}>
+                                    <Printer className="h-3.5 w-3.5" />
+                                    Print
+                                  </Link>
+                                </Button>
+                              </div>
                             </td>
                           </tr>
                         ))}
@@ -3567,6 +3715,121 @@ export function BillingClient({
             </div>
           </SectionCard>
         </TabsContent>
+
+        {/* TAB 3: PRODUCT RETURNS */}
+        <TabsContent value="returns" className="min-w-0 space-y-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+            <StatCard
+              title="Posted Returns"
+              value={returnSummary.totalReturns}
+              icon={RotateCcw}
+              tone="sky"
+            />
+            <StatCard
+              title="Returned Shirts"
+              value={`${returnSummary.totalReturnedPieces.toLocaleString("en-IN")} pcs`}
+              icon={Shirt}
+              tone="neutral"
+            />
+            <StatCard
+              title="Total Return Value"
+              value={formatPaiseINR(returnSummary.totalReturnPaise)}
+              icon={Receipt}
+              tone="success"
+            />
+          </div>
+
+          <SectionCard
+            title="Product Returns & Credit Notes"
+            description="Returned wholesale shirts restocked into inventory or marked damaged, with automatic customer ledger adjustments."
+            icon={RotateCcw}
+            action={
+              canCreateBill ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => openReturnModal()}
+                >
+                  <Plus className="h-4 w-4" />
+                  Return Product
+                </Button>
+              ) : undefined
+            }
+          >
+            {salesReturns.length === 0 ? (
+              <EmptyState
+                icon={<RotateCcw className="h-6 w-6" />}
+                title="No product returns recorded"
+                description="Use Return Product above or click Return on any invoice to accept returned shirts and adjust stock."
+                action={
+                  canCreateBill ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => openReturnModal()}
+                    >
+                      <RotateCcw className="h-4 w-4" />
+                      Return Product
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ) : (
+              <div className="space-y-2.5">
+                {salesReturns.map((ret) => (
+                  <div
+                    key={ret._id}
+                    className="rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] p-3.5 text-xs"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono font-bold text-[#1B679D]">
+                            {ret.returnNumber}
+                          </span>
+                          <Link
+                            href={`/customers/${ret.customerId}`}
+                            className="font-semibold text-[#243447] hover:text-[#1B679D] hover:underline"
+                          >
+                            {ret.customerName}
+                          </Link>
+                          {ret.originalInvoiceNumber && (
+                            <Badge variant="outline" className="text-[10px]">
+                              Bill {ret.originalInvoiceNumber}
+                            </Badge>
+                          )}
+                          <StatusBadge status={ret.status} />
+                        </div>
+                        <p className="mt-1 text-[#243447]">{ret.reason}</p>
+                        <p className="mt-0.5 text-[11px] text-[#718096]">
+                          {formatDate(ret.returnDate)} •{" "}
+                          {ret.totalReturnedPieces} pcs returned •{" "}
+                          {ret.refundMode.replaceAll("_", " ")}
+                        </p>
+                      </div>
+                      <div className="text-right font-bold tabular-nums text-[#229B70]">
+                        -{formatPaiseINR(ret.totalReturnPaise)}
+                      </div>
+                    </div>
+                    <div className="mt-2 flex flex-wrap gap-1.5 border-t border-[#E4ECF2] pt-2">
+                      {ret.items.map((it, i) => (
+                        <Badge
+                          key={`${it.productVariantId}-${i}`}
+                          variant={it.restockable ? "secondary" : "warning"}
+                          className="text-[10px]"
+                        >
+                          {it.productName} ({it.color} • {it.size}) ×{" "}
+                          {it.returnedQty}{" "}
+                          {it.restockable ? "Restocked" : "Damaged"}
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </SectionCard>
+        </TabsContent>
       </Tabs>
 
       {/* Add New Retailer Dialog right inside Billing without leaving draft */}
@@ -3575,6 +3838,32 @@ export function BillingClient({
         onOpenChange={setAddCustomerOpen}
         editingCustomer={null}
         onSaved={handleCustomerCreated}
+      />
+
+      {/* Return Product Dialog */}
+      <ReturnProductDialog
+        open={returnOpen}
+        onOpenChange={setReturnOpen}
+        initialCustomerId={returnPrefill.customerId}
+        initialCustomerName={returnPrefill.customerName}
+        initialSalesInvoiceId={returnPrefill.salesInvoiceId}
+        initialInvoiceNumber={returnPrefill.invoiceNumber}
+        customers={bootstrap.customers}
+        catalogProducts={bootstrap.catalogProducts}
+        onRecorded={() => void refreshBootstrapAndHistory()}
+      />
+
+      {/* Restore / Cancel Bill Dialog */}
+      <RestoreInvoiceDialog
+        open={Boolean(restoreTarget)}
+        onOpenChange={(isOpen) => {
+          if (!isOpen) setRestoreTarget(null);
+        }}
+        invoice={restoreTarget}
+        onRestored={() => {
+          setRestoreTarget(null);
+          void refreshBootstrapAndHistory();
+        }}
       />
     </div>
   );
