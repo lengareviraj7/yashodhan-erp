@@ -35,6 +35,7 @@ import {
 } from "@/app/api/billing/invoices/route";
 import { GET as billingInvoiceDetailGet } from "@/app/api/billing/invoices/[id]/route";
 import { POST as sizeSetsPost } from "@/app/api/size-sets/route";
+import { POST as productsPost } from "@/app/api/products/route";
 import { PUT as settingsPut } from "@/app/api/settings/route";
 
 function setSessionForUser(user: {
@@ -896,5 +897,158 @@ describe("Wholesale Billing / POS Module", () => {
       "Station Road, Near Bus Stand, Tasgaon"
     );
     expect(detail.shopSettings.defaultPrintFormat).toBe("CLASSIC");
+  });
+
+  it("shows a newly created one-time product and its multi-colour size sets immediately in billing", async () => {
+    const { admin, customer } = await seedBillingContext();
+    setSessionForUser(admin);
+
+    const suffix = Date.now().toString(36).toUpperCase();
+    const styleCode = `ONETIME-${suffix}`;
+    const colors = ["Black", "Blue", "White"];
+    const sizes = ["M", "L", "XL"];
+
+    const variants = colors.flatMap((color) =>
+      sizes.map((size) => ({
+        color,
+        size,
+        sku: `${styleCode}-${color.slice(0, 3).toUpperCase()}-${size}`,
+        openingStock: 10,
+        unitCost: 220,
+        wholesalePrice: color === "White" ? 320 : 300,
+        mrp: 599,
+        minStockLevel: 5,
+        isActive: true,
+      }))
+    );
+
+    const sizeSets = [
+      ...colors.map((color) => ({
+        name: "Standard Set",
+        code: `${styleCode}-${color.slice(0, 3).toUpperCase()}-STD`,
+        color,
+        items: sizes.map((size) => ({ size, qty: 1 })),
+        discountType: "NONE" as const,
+        discountValue: 0,
+        isDefault: true,
+        isActive: true,
+      })),
+      ...colors.map((color) => ({
+        name: "1-2-1 Core Set",
+        code: `${styleCode}-${color.slice(0, 3).toUpperCase()}-CORE`,
+        color,
+        items: [
+          { size: "M", qty: 1 },
+          { size: "L", qty: 2 },
+          { size: "XL", qty: 1 },
+        ],
+        discountType: "NONE" as const,
+        discountValue: 0,
+        isDefault: false,
+        isActive: true,
+      })),
+    ];
+
+    const createRes = await productsPost(
+      new Request("http://localhost/api/products", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          styleCode,
+          name: "One-Time Multi-Colour Twill",
+          category: "CASUAL",
+          fabricType: "Cotton Twill",
+          gstRate: 5,
+          colors,
+          variants,
+          sizeSets,
+          status: "ACTIVE",
+        }),
+      })
+    );
+
+    expect(createRes.status).toBe(201);
+    const createdBody = await createRes.json();
+    expect(createdBody.product.styleCode).toBe(styleCode);
+    expect(createdBody.product.variants).toHaveLength(9);
+    expect(createdBody.product.sizeSets).toHaveLength(6);
+
+    const bootRes = await billingBootstrapGet(
+      new NextRequest("http://localhost/api/billing/bootstrap")
+    );
+    expect(bootRes.status).toBe(200);
+    const boot = await bootRes.json();
+    const billingProduct = boot.catalogProducts.find(
+      (p: { _id: string }) => p._id === createdBody.product._id
+    );
+    expect(billingProduct).toBeTruthy();
+    expect(billingProduct.colors.map((c: { color: string }) => c.color)).toEqual(
+      expect.arrayContaining(colors)
+    );
+
+    const blackOpt = billingProduct.colors.find(
+      (c: { color: string }) => c.color === "Black"
+    );
+    const blueOpt = billingProduct.colors.find(
+      (c: { color: string }) => c.color === "Blue"
+    );
+    const whiteOpt = billingProduct.colors.find(
+      (c: { color: string }) => c.color === "White"
+    );
+    expect(blackOpt.sizeSets).toHaveLength(2);
+    expect(blueOpt.sizeSets).toHaveLength(2);
+    expect(whiteOpt.sizeSets).toHaveLength(2);
+
+    const blackStd = blackOpt.sizeSets.find(
+      (s: { setName: string }) => s.setName === "Standard Set"
+    );
+    const blueCore = blueOpt.sizeSets.find(
+      (s: { setName: string }) => s.setName === "1-2-1 Core Set"
+    );
+    const whiteStd = whiteOpt.sizeSets.find(
+      (s: { setName: string }) => s.setName === "Standard Set"
+    );
+    expect(blackStd).toBeTruthy();
+    expect(blueCore).toBeTruthy();
+    expect(whiteStd).toBeTruthy();
+
+    // Black Standard Set: 3 pcs * 300 = 900
+    // Blue 1-2-1 Core Set: 4 pcs * 300 = 1200 (2 sets = 2400)
+    // White Standard Set: 3 pcs * 320 = 960
+    const invRes = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          invoiceDate: "2026-12-11",
+          sizeSetLines: [
+            { sizeSetId: blackStd._id, color: "Black", setCount: 1 },
+            { sizeSetId: blueCore._id, color: "Blue", setCount: 2 },
+            { sizeSetId: whiteStd._id, color: "White", setCount: 1 },
+          ],
+          paymentMode: "CREDIT",
+          amountReceived: 0,
+        }),
+      })
+    );
+    expect(invRes.status).toBe(201);
+    const invBody = await invRes.json();
+    expect(invBody.invoice.totalSetCount).toBe(4);
+    expect(invBody.invoice.totalPieces).toBe(14); // 3 + 8 + 3
+    expect(invBody.invoice.grossAmountPaise).toBe(426000); // 900 + 2400 + 960 = ₹4,260
+
+    const blueL = await ProductVariant.findOne({
+      productStyleId: createdBody.product._id,
+      color: "Blue",
+      size: "L",
+    }).lean();
+    const whiteM = await ProductVariant.findOne({
+      productStyleId: createdBody.product._id,
+      color: "White",
+      size: "M",
+    }).lean();
+    expect(blueL?.currentStock).toBe(6); // 10 - (2 sets * 2 L)
+    expect(whiteM?.currentStock).toBe(9); // 10 - (1 set * 1 M)
   });
 });
