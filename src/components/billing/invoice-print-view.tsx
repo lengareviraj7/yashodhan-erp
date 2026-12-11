@@ -21,6 +21,7 @@ import { Badge } from "@/components/ui/badge";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { ReturnProductDialog } from "@/components/billing/return-product-dialog";
 import { RestoreInvoiceDialog } from "@/components/billing/restore-invoice-dialog";
+import { mergePrintSetLines } from "@/lib/domain/product-pricing";
 import {
   amountInWordsINR,
   formatDate,
@@ -266,26 +267,8 @@ export function InvoicePrintView({
 
   // Print lines never show colour — show category, unit piece price, set price, qty & total amount
   const printSetLines = useMemo(() => {
-    type ConsolidatedSetLine = SalesInvoiceDTO["sizeSetLines"][number] & {
-      unitPriceLabel: string;
-      unitPriceCurrencyLabel: string;
-    };
-    const byKey = new Map<string, ConsolidatedSetLine>();
-
-    for (const line of invoice.sizeSetLines) {
-      const rates = Array.from(
-        new Set(
-          (line.variantBreakdown ?? [])
-            .map((vb) => vb.ratePerPiecePaise)
-            .filter((r) => Number.isFinite(r))
-        )
-      ).sort((a, b) => a - b);
-      const unitKey =
-        rates.length === 0
-          ? String(Math.round(line.setRatePaise / Math.max(1, line.piecesPerSet)))
-          : rates.length === 1
-            ? String(rates[0])
-            : `${rates[0]}-${rates[rates.length - 1]}`;
+    return mergePrintSetLines(invoice.sizeSetLines).map((line) => {
+      const rates = line.unitRatesPaise;
       const unitPriceLabel =
         rates.length === 0
           ? formatPlainINR(
@@ -303,49 +286,12 @@ export function InvoicePrintView({
             ? formatPaiseINR(rates[0])
             : `${formatPaiseINR(rates[0])}–${formatPaiseINR(rates[rates.length - 1])}`;
 
-      const lineDiscPaise = line.lineDiscountPaise ?? line.discountPaise ?? 0;
-      const discBps =
-        line.grossAmountPaise > 0
-          ? Math.round((lineDiscPaise * 10000) / line.grossAmountPaise)
-          : 0;
-      const categoryLabel = line.category?.trim() || "Shirts";
-      const key = `${line.productStyleId}::${categoryLabel.toLowerCase()}::${line.setName.trim().toLowerCase()}::${unitKey}::${line.setRatePaise}::${line.gstRate}::${discBps}`;
-
-      const existing = byKey.get(key);
-      if (!existing) {
-        byKey.set(key, {
-          ...line,
-          category: categoryLabel,
-          color: "",
-          variantBreakdown: (line.variantBreakdown ?? []).map((vb) => ({ ...vb })),
-          unitPriceLabel,
-          unitPriceCurrencyLabel,
-        });
-      } else {
-        existing.setCount += line.setCount;
-        existing.totalPieces += line.totalPieces;
-        existing.grossAmountPaise += line.grossAmountPaise;
-        existing.lineDiscountPaise += line.lineDiscountPaise;
-        existing.discountPaise += line.discountPaise;
-        existing.taxableAmountPaise += line.taxableAmountPaise;
-        existing.cgstPaise += line.cgstPaise;
-        existing.sgstPaise += line.sgstPaise;
-        existing.igstPaise += line.igstPaise;
-        existing.lineTotalPaise += line.lineTotalPaise;
-        for (const vb of line.variantBreakdown ?? []) {
-          const match = existing.variantBreakdown.find(
-            (e) => e.size.toUpperCase() === vb.size.toUpperCase()
-          );
-          if (match) {
-            match.totalQty += vb.totalQty;
-          } else {
-            existing.variantBreakdown.push({ ...vb });
-          }
-        }
-      }
-    }
-
-    return Array.from(byKey.values());
+      return {
+        ...line,
+        unitPriceLabel,
+        unitPriceCurrencyLabel,
+      };
+    });
   }, [invoice.sizeSetLines]);
 
   const printLooseLines = useMemo(() => {
@@ -1079,16 +1025,18 @@ export function InvoicePrintView({
                         : "0.00"}
                     </span>
                   </div>
-                  <div className="flex items-baseline gap-2">
-                    <span className="w-[138px] shrink-0 text-right text-[#4B5563]">
-                      ROUND OFF
-                    </span>
-                    <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 text-right font-medium text-[#111827]">
-                      {invoice.roundOffPaise > 0
-                        ? `+${formatPlainINR(invoice.roundOffPaise)}`
-                        : formatPlainINR(invoice.roundOffPaise)}
-                    </span>
-                  </div>
+                  {invoice.roundOffPaise !== 0 && (
+                    <div className="flex items-baseline gap-2">
+                      <span className="w-[138px] shrink-0 text-right text-[#4B5563]">
+                        ROUND OFF
+                      </span>
+                      <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 text-right font-medium text-[#111827]">
+                        {invoice.roundOffPaise > 0
+                          ? `+${formatPlainINR(invoice.roundOffPaise)}`
+                          : formatPlainINR(invoice.roundOffPaise)}
+                      </span>
+                    </div>
+                  )}
                   <div className="mt-1.5 flex items-baseline gap-2 border-t-[1.5px] border-[#B69256] pt-1.5">
                     <span className="w-[138px] shrink-0 text-right text-[11.5px] font-extrabold uppercase tracking-wide text-[#212D3A]">
                       GRAND TOTAL
@@ -1340,12 +1288,20 @@ export function InvoicePrintView({
             <section className="vf-invoice-avoid-break border-b border-[#B9DCF2] py-2 text-[10px] tabular-nums">
               <div className="space-y-0.5">
                 <div className="flex justify-between">
-                  <span className="text-[#52657A]">Subtotal:</span>
+                  <span className="text-[#52657A]">
+                    {invoice.gstEnabled && invoice.taxMode === "INCLUSIVE"
+                      ? "Subtotal (Incl. GST):"
+                      : "Subtotal:"}
+                  </span>
                   <span>{formatPaiseINR(invoice.grossAmountPaise)}</span>
                 </div>
                 {invoice.discountPaise > 0 && (
                   <div className="flex justify-between">
-                    <span className="text-[#52657A]">Discount:</span>
+                    <span className="text-[#52657A]">
+                      {invoice.gstEnabled && invoice.taxMode === "INCLUSIVE"
+                        ? "Discount (Incl. GST):"
+                        : "Discount:"}
+                    </span>
                     <span>-{formatPaiseINR(invoice.discountPaise)}</span>
                   </div>
                 )}
@@ -2045,13 +2001,21 @@ export function InvoicePrintView({
               <div className="col-span-5 rounded border border-[#B9DCF2] bg-[#F8FCFF] p-2.5 tabular-nums">
                 <div className="space-y-1">
                   <div className="flex justify-between">
-                    <span className="text-[#52657A]">Subtotal (Gross)</span>
+                    <span className="text-[#52657A]">
+                      {invoice.gstEnabled && invoice.taxMode === "INCLUSIVE"
+                        ? "Subtotal (Gross, Incl. GST)"
+                        : "Subtotal (Gross)"}
+                    </span>
                     <span className="font-medium text-[#142230]">
                       {formatPaiseINR(invoice.grossAmountPaise)}
                     </span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-[#52657A]">Discount</span>
+                    <span className="text-[#52657A]">
+                      {invoice.gstEnabled && invoice.taxMode === "INCLUSIVE"
+                        ? "Discount (Incl. GST)"
+                        : "Discount"}
+                    </span>
                     <span
                       className={
                         invoice.discountPaise > 0
@@ -2104,13 +2068,15 @@ export function InvoicePrintView({
                     </div>
                   )}
 
-                  <div className="flex justify-between">
-                    <span className="text-[#52657A]">Round-off</span>
-                    <span className="text-[#243447]">
-                      {invoice.roundOffPaise > 0 ? "+" : ""}
-                      {formatPaiseINR(invoice.roundOffPaise)}
-                    </span>
-                  </div>
+                  {invoice.roundOffPaise !== 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-[#52657A]">Round-off</span>
+                      <span className="text-[#243447]">
+                        {invoice.roundOffPaise > 0 ? "+" : ""}
+                        {formatPaiseINR(invoice.roundOffPaise)}
+                      </span>
+                    </div>
+                  )}
 
                   <div
                     className={`flex justify-between border-t-2 border-[#A8D5F0] pt-1.5 font-bold text-[#142230] ${

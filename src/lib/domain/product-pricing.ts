@@ -1569,3 +1569,114 @@ export function calculateWholesaleInvoicePaise(params: {
     looseLines,
   };
 }
+
+export interface PrintableSetLineLike {
+  sizeSetId: string;
+  setCode: string;
+  productStyleId: string;
+  styleCode: string;
+  productName: string;
+  category?: string;
+  hsnCode?: string;
+  color: string;
+  setName: string;
+  setCount: number;
+  piecesPerSet: number;
+  totalPieces: number;
+  setRatePaise: number;
+  grossAmountPaise: number;
+  lineDiscountPaise?: number;
+  discountPaise: number;
+  gstRate: number;
+  taxableAmountPaise: number;
+  cgstPaise: number;
+  sgstPaise: number;
+  igstPaise: number;
+  lineTotalPaise: number;
+  variantBreakdown: Array<{
+    productVariantId: string;
+    sku: string;
+    size: string;
+    qtyPerSet: number;
+    totalQty: number;
+    ratePerPiecePaise: number;
+    costPerPiecePaise?: number;
+  }>;
+}
+
+/**
+ * Consolidates colour-specific set lines into colour-free print rows grouped by
+ * (style, category, setName, unitRate, setRate, gstRate), summing qty & discounts
+ * so small rounding differences in fixed-discount proration never split rows.
+ */
+export function mergePrintSetLines<T extends PrintableSetLineLike>(
+  lines: readonly T[]
+): Array<T & { category: string; unitRatesPaise: number[] }> {
+  type Merged = T & { category: string; unitRatesPaise: number[] };
+  const byKey = new Map<string, Merged>();
+
+  for (const line of lines) {
+    const unitRatesPaise = Array.from(
+      new Set(
+        (line.variantBreakdown ?? [])
+          .map((vb) => vb.ratePerPiecePaise)
+          .filter((r) => Number.isFinite(r))
+      )
+    ).sort((a, b) => a - b);
+
+    const unitKey =
+      unitRatesPaise.length === 0
+        ? String(Math.round(line.setRatePaise / Math.max(1, line.piecesPerSet)))
+        : unitRatesPaise.length === 1
+          ? String(unitRatesPaise[0])
+          : `${unitRatesPaise[0]}-${unitRatesPaise[unitRatesPaise.length - 1]}`;
+
+    const categoryLabel = line.category?.trim() || "Shirts";
+    const key = `${line.productStyleId}::${categoryLabel.toLowerCase()}::${line.setName.trim().toLowerCase()}::${unitKey}::${line.setRatePaise}::${line.gstRate}`;
+
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, {
+        ...line,
+        category: categoryLabel,
+        color: "",
+        variantBreakdown: (line.variantBreakdown ?? []).map((vb) => ({ ...vb })),
+        unitRatesPaise,
+      });
+    } else {
+      existing.setCount += line.setCount;
+      existing.totalPieces += line.totalPieces;
+      existing.grossAmountPaise += line.grossAmountPaise;
+      if (
+        existing.lineDiscountPaise !== undefined ||
+        line.lineDiscountPaise !== undefined
+      ) {
+        existing.lineDiscountPaise =
+          (existing.lineDiscountPaise ?? 0) + (line.lineDiscountPaise ?? 0);
+      }
+      existing.discountPaise += line.discountPaise;
+      existing.taxableAmountPaise += line.taxableAmountPaise;
+      existing.cgstPaise += line.cgstPaise;
+      existing.sgstPaise += line.sgstPaise;
+      existing.igstPaise += line.igstPaise;
+      existing.lineTotalPaise += line.lineTotalPaise;
+      for (const vb of line.variantBreakdown ?? []) {
+        const match = existing.variantBreakdown.find(
+          (e) => e.size.toUpperCase() === vb.size.toUpperCase()
+        );
+        if (match) {
+          match.totalQty += vb.totalQty;
+        } else {
+          existing.variantBreakdown.push({ ...vb });
+        }
+      }
+    }
+  }
+
+  return Array.from(byKey.values());
+}
+
+export function normalizePhoneForMatch(phone: string): string {
+  const digits = phone.replace(/\D/g, "");
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}

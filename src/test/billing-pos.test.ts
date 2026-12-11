@@ -28,6 +28,12 @@ import { SalesInvoice } from "@/models/SalesInvoice";
 import { PaymentReceipt } from "@/models/PaymentReceipt";
 import { StockMovement } from "@/models/StockMovement";
 import { AuditLog } from "@/models/AuditLog";
+import {
+  calculateWholesaleInvoicePaise,
+  mergePrintSetLines,
+  normalizePhoneForMatch,
+} from "@/lib/domain/product-pricing";
+import { POST as customersPost } from "@/app/api/customers/route";
 import { GET as billingBootstrapGet } from "@/app/api/billing/bootstrap/route";
 import {
   GET as billingInvoicesGet,
@@ -1315,5 +1321,444 @@ describe("Wholesale Billing / POS Module", () => {
       { params: Promise.resolve({ id: invoiceId }) }
     );
     expect(secondRes.status).toBe(400);
+  });
+
+  it("FIX 2: reuses newly created customer after failed invoice POST without creating duplicates and matches formatted phone numbers", async () => {
+    const { admin, sizeSet } = await seedBillingContext();
+    setSessionForUser(admin);
+
+    const uniquePhone = "9822011223";
+    expect(normalizePhoneForMatch(`+91 ${uniquePhone.slice(0, 5)}-${uniquePhone.slice(5)}`)).toBe(
+      uniquePhone
+    );
+
+    // 1. Simulate inline New Customer creation before posting invoice
+    const custRes = await customersPost(
+      new Request("http://localhost/api/customers", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          shopName: "Retry Safe Menswear",
+          phone: uniquePhone,
+          address: "Station Road",
+          village: "Tasgaon",
+          city: "Tasgaon",
+          stateCode: "27",
+        }),
+      })
+    );
+    expect(custRes.status).toBe(201);
+    const createdCust = (await custRes.json()).customer;
+
+    // 2. First invoice attempt fails (e.g. insufficient stock: 99 sets exceeds 15 L pcs)
+    const failRes = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: createdCust._id,
+          invoiceDate: "2026-12-11",
+          sizeSetLines: [{ sizeSetId: sizeSet._id.toString(), setCount: 99 }],
+          paymentMode: "CREDIT",
+          amountReceived: 0,
+        }),
+      })
+    );
+    expect(failRes.status).toBe(400);
+
+    // 3. Retry reuses the same customerId -> succeeds without creating a second Customer document
+    const retryRes = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: createdCust._id,
+          invoiceDate: "2026-12-11",
+          sizeSetLines: [{ sizeSetId: sizeSet._id.toString(), setCount: 1 }],
+          paymentMode: "CREDIT",
+          amountReceived: 0,
+        }),
+      })
+    );
+    expect(retryRes.status).toBe(201);
+    const retryBody = await retryRes.json();
+    expect(retryBody.invoice.customerId).toBe(createdCust._id);
+
+    const matchingCustomers = await Customer.find({ phone: uniquePhone }).lean();
+    expect(matchingCustomers).toHaveLength(1);
+  });
+
+  it("FIX 3: guarantees screen Grand Total (Payable) equals printed invoice Grand Total with non-zero round-off", async () => {
+    const { admin, customer, sizeSet, variants } = await seedBillingContext();
+    setSessionForUser(admin);
+
+    await ShopSettings.updateOne(
+      { key: "DEFAULT" },
+      { $set: { gstEnabled: true, taxMode: "EXCLUSIVE", roundOffEnabled: true } }
+    );
+
+    // Pick 1 loose L shirt (₹340) + ₹13 fixed discount -> net ₹327 -> 5% GST = ₹16.35 -> exact ₹343.35 -> roundOff -₹0.35 -> ₹343.00
+    const looseL = variants.L;
+    const screenCalc = calculateWholesaleInvoicePaise({
+      gstEnabled: true,
+      taxMode: "EXCLUSIVE",
+      roundOffEnabled: true,
+      isInterState: false,
+      sizeSetLines: [],
+      looseLines: [
+        {
+          productVariantId: looseL._id.toString(),
+          productStyleId: looseL.productStyleId.toString(),
+          sku: looseL.sku,
+          styleCode: "LN001",
+          productName: "Linen Shirt",
+          color: looseL.color,
+          size: looseL.size,
+          quantity: 1,
+          ratePerPiecePaise: looseL.wholesaleRatePaise,
+          costPerPiecePaise: looseL.costPricePaise,
+          gstRate: 5,
+          discountType: "FIXED",
+          discountValue: 13,
+        },
+      ],
+      billDiscountType: "NONE",
+      billDiscountValue: 0,
+    });
+
+    expect(screenCalc.roundOffPaise).not.toBe(0);
+    expect(screenCalc.exactTotalPaise + screenCalc.roundOffPaise).toBe(
+      screenCalc.grandTotalPaise
+    );
+
+    const invRes = await billingInvoicesPost(
+      new Request("http://localhost/api/billing/invoices", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          customerId: customer._id.toString(),
+          invoiceDate: "2026-12-11",
+          sizeSetLines: [],
+          looseLines: [
+            {
+              productVariantId: looseL._id.toString(),
+              quantity: 1,
+              gstRate: 5,
+              discountType: "FIXED",
+              discountValue: 13,
+            },
+          ],
+          paymentMode: "CASH",
+          amountReceived: screenCalc.grandTotalPaise / 100,
+        }),
+      })
+    );
+    expect(invRes.status).toBe(201);
+    const inv = (await invRes.json()).invoice;
+
+    expect(inv.subtotalTaxablePaise + inv.totalGstPaise).toBe(
+      screenCalc.exactTotalPaise
+    );
+    expect(inv.roundOffPaise).toBe(screenCalc.roundOffPaise);
+    expect(inv.grandTotalPaise).toBe(screenCalc.grandTotalPaise);
+
+    // Verify unused sizeSet doesn't trigger unused warning while still checking inclusive round-off
+    expect(sizeSet.setName).toBeTruthy();
+  });
+
+  it("FIX 6: merges same-product set lines with unequal prorated fixed discounts into one colour-free print row", () => {
+    const merged = mergePrintSetLines([
+      {
+        sizeSetId: "ss-blk",
+        setCode: "STD5",
+        productStyleId: "style-1",
+        styleCode: "C O PLANE",
+        productName: "Cotton Oxford plane",
+        category: "Formal Shirts",
+        hsnCode: "6205",
+        color: "Black",
+        setName: "Standard Set",
+        setCount: 1,
+        piecesPerSet: 3,
+        totalPieces: 3,
+        setRatePaise: 93000,
+        grossAmountPaise: 93000,
+        lineDiscountPaise: 3333, // 358 bps
+        discountPaise: 3333,
+        gstRate: 5,
+        taxableAmountPaise: 89667,
+        cgstPaise: 2242,
+        sgstPaise: 2242,
+        igstPaise: 0,
+        lineTotalPaise: 94151,
+        variantBreakdown: [
+          {
+            productVariantId: "v1",
+            sku: "C-BLK-M",
+            size: "M",
+            qtyPerSet: 1,
+            totalQty: 1,
+            ratePerPiecePaise: 31000,
+            costPerPiecePaise: 20000,
+          },
+          {
+            productVariantId: "v2",
+            sku: "C-BLK-L",
+            size: "L",
+            qtyPerSet: 1,
+            totalQty: 1,
+            ratePerPiecePaise: 31000,
+            costPerPiecePaise: 20000,
+          },
+          {
+            productVariantId: "v3",
+            sku: "C-BLK-XL",
+            size: "XL",
+            qtyPerSet: 1,
+            totalQty: 1,
+            ratePerPiecePaise: 31000,
+            costPerPiecePaise: 20000,
+          },
+        ],
+      },
+      {
+        sizeSetId: "ss-wht",
+        setCode: "STD5",
+        productStyleId: "style-1",
+        styleCode: "C O PLANE",
+        productName: "Cotton Oxford plane",
+        category: "Formal Shirts",
+        hsnCode: "6205",
+        color: "White",
+        setName: "Standard Set",
+        setCount: 2,
+        piecesPerSet: 3,
+        totalPieces: 6,
+        setRatePaise: 93000,
+        grossAmountPaise: 186000,
+        lineDiscountPaise: 6667, // 358 bps vs 359 bps if prorated across unequal rates
+        discountPaise: 6667,
+        gstRate: 5,
+        taxableAmountPaise: 179333,
+        cgstPaise: 4483,
+        sgstPaise: 4484,
+        igstPaise: 0,
+        lineTotalPaise: 188300,
+        variantBreakdown: [
+          {
+            productVariantId: "v4",
+            sku: "C-WHT-M",
+            size: "M",
+            qtyPerSet: 1,
+            totalQty: 2,
+            ratePerPiecePaise: 31000,
+            costPerPiecePaise: 20000,
+          },
+          {
+            productVariantId: "v5",
+            sku: "C-WHT-L",
+            size: "L",
+            qtyPerSet: 1,
+            totalQty: 2,
+            ratePerPiecePaise: 31000,
+            costPerPiecePaise: 20000,
+          },
+          {
+            productVariantId: "v6",
+            sku: "C-WHT-XL",
+            size: "XL",
+            qtyPerSet: 1,
+            totalQty: 2,
+            ratePerPiecePaise: 31000,
+            costPerPiecePaise: 20000,
+          },
+        ],
+      },
+      {
+        sizeSetId: "ss-blu-diff",
+        setCode: "STD6",
+        productStyleId: "style-1",
+        styleCode: "C O PLANE",
+        productName: "Cotton Oxford plane",
+        category: "Formal Shirts",
+        hsnCode: "6205",
+        color: "Blue",
+        setName: "Standard Set",
+        setCount: 1,
+        piecesPerSet: 3,
+        totalPieces: 3,
+        setRatePaise: 96000, // Different set rate -> stays separate row
+        grossAmountPaise: 96000,
+        lineDiscountPaise: 0,
+        discountPaise: 0,
+        gstRate: 5,
+        taxableAmountPaise: 96000,
+        cgstPaise: 2400,
+        sgstPaise: 2400,
+        igstPaise: 0,
+        lineTotalPaise: 100800,
+        variantBreakdown: [
+          {
+            productVariantId: "v7",
+            sku: "C-BLU-M",
+            size: "M",
+            qtyPerSet: 1,
+            totalQty: 1,
+            ratePerPiecePaise: 32000,
+            costPerPiecePaise: 20000,
+          },
+        ],
+      },
+    ]);
+
+    expect(merged).toHaveLength(2);
+    const first = merged[0];
+    expect(first.color).toBe("");
+    expect(first.setCount).toBe(3);
+    expect(first.totalPieces).toBe(9);
+    expect(first.grossAmountPaise).toBe(279000);
+    expect(first.lineDiscountPaise).toBe(10000);
+    expect(first.discountPaise).toBe(10000);
+    expect(first.lineTotalPaise).toBe(282451);
+    expect(first.variantBreakdown.map((v) => `${v.size}:${v.totalQty}`)).toEqual([
+      "M:3",
+      "L:3",
+      "XL:3",
+    ]);
+    expect(merged[1].setRatePaise).toBe(96000);
+  });
+
+  it("FIX 6 (different FIXED rounding): merges two colours of the same set into one row with summed qty, discount, total, and derived discount %", () => {
+    const blackLine = {
+      sizeSetId: "ss-blk",
+      setCode: "STD3",
+      productStyleId: "style-ox",
+      styleCode: "C O PLANE",
+      productName: "Cotton Oxford plane",
+      category: "Shirts",
+      hsnCode: "6205",
+      color: "Black",
+      setName: "Standard Set",
+      setCount: 1,
+      piecesPerSet: 3,
+      totalPieces: 3,
+      setRatePaise: 93000,
+      grossAmountPaise: 93000,
+      lineDiscountPaise: 3300, // 355 bps (3.5%)
+      discountPaise: 3300,
+      gstRate: 5,
+      taxableAmountPaise: 89700,
+      cgstPaise: 2242,
+      sgstPaise: 2243,
+      igstPaise: 0,
+      lineTotalPaise: 94185,
+      variantBreakdown: [
+        {
+          productVariantId: "v-blk-m",
+          sku: "C-BLK-M",
+          size: "M",
+          qtyPerSet: 1,
+          totalQty: 1,
+          ratePerPiecePaise: 31000,
+          costPerPiecePaise: 20000,
+        },
+        {
+          productVariantId: "v-blk-l",
+          sku: "C-BLK-L",
+          size: "L",
+          qtyPerSet: 1,
+          totalQty: 1,
+          ratePerPiecePaise: 31000,
+          costPerPiecePaise: 20000,
+        },
+        {
+          productVariantId: "v-blk-xl",
+          sku: "C-BLK-XL",
+          size: "XL",
+          qtyPerSet: 1,
+          totalQty: 1,
+          ratePerPiecePaise: 31000,
+          costPerPiecePaise: 20000,
+        },
+      ],
+    };
+
+    const whiteLine = {
+      sizeSetId: "ss-wht",
+      setCode: "STD3",
+      productStyleId: "style-ox",
+      styleCode: "C O PLANE",
+      productName: "Cotton Oxford plane",
+      category: "Shirts",
+      hsnCode: "6205",
+      color: "White",
+      setName: "Standard Set",
+      setCount: 1,
+      piecesPerSet: 3,
+      totalPieces: 3,
+      setRatePaise: 93000,
+      grossAmountPaise: 93000,
+      lineDiscountPaise: 3400, // 366 bps (3.7%) — different FIXED-discount rounding vs Black
+      discountPaise: 3400,
+      gstRate: 5,
+      taxableAmountPaise: 89600,
+      cgstPaise: 2240,
+      sgstPaise: 2240,
+      igstPaise: 0,
+      lineTotalPaise: 94080,
+      variantBreakdown: [
+        {
+          productVariantId: "v-wht-m",
+          sku: "C-WHT-M",
+          size: "M",
+          qtyPerSet: 1,
+          totalQty: 1,
+          ratePerPiecePaise: 31000,
+          costPerPiecePaise: 20000,
+        },
+        {
+          productVariantId: "v-wht-l",
+          sku: "C-WHT-L",
+          size: "L",
+          qtyPerSet: 1,
+          totalQty: 1,
+          ratePerPiecePaise: 31000,
+          costPerPiecePaise: 20000,
+        },
+        {
+          productVariantId: "v-wht-xl",
+          sku: "C-WHT-XL",
+          size: "XL",
+          qtyPerSet: 1,
+          totalQty: 1,
+          ratePerPiecePaise: 31000,
+          costPerPiecePaise: 20000,
+        },
+      ],
+    };
+
+    const merged = mergePrintSetLines([blackLine, whiteLine]);
+
+    expect(merged).toHaveLength(1);
+    const row = merged[0];
+    expect(row.color).toBe("");
+    expect(row.setCount).toBe(blackLine.setCount + whiteLine.setCount);
+    expect(row.totalPieces).toBe(blackLine.totalPieces + whiteLine.totalPieces);
+    expect(row.grossAmountPaise).toBe(
+      blackLine.grossAmountPaise + whiteLine.grossAmountPaise
+    );
+    expect(row.lineDiscountPaise).toBe(
+      blackLine.lineDiscountPaise + whiteLine.lineDiscountPaise
+    );
+    expect(row.discountPaise).toBe(
+      blackLine.discountPaise + whiteLine.discountPaise
+    );
+    expect(row.lineTotalPaise).toBe(
+      blackLine.lineTotalPaise + whiteLine.lineTotalPaise
+    );
+
+    // Printed discount % in classicRows is derived from summed discount / summed gross (3.6%), not Black's 3.5%
+    const derivedDiscPct = `${(((row.lineDiscountPaise ?? 0) * 100) / row.grossAmountPaise).toFixed(1).replace(/\.0$/, "")}%`;
+    expect(derivedDiscPct).toBe("3.6%");
   });
 });

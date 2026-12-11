@@ -39,6 +39,7 @@ import { ReturnProductDialog } from "@/components/billing/return-product-dialog"
 import { RestoreInvoiceDialog } from "@/components/billing/restore-invoice-dialog";
 import {
   calculateWholesaleInvoicePaise,
+  normalizePhoneForMatch,
   type BillingDiscountType,
 } from "@/lib/domain/product-pricing";
 import { buildTaxSelectOptions } from "@/lib/domain/settings-defaults";
@@ -133,6 +134,40 @@ function addDaysISO(baseDate: string, days: number): string {
   if (Number.isNaN(d.getTime())) return toISODateInput();
   d.setUTCDate(d.getUTCDate() + Math.max(0, days));
   return d.toISOString().slice(0, 10);
+}
+
+function scaleFixedDiscountRupees(params: {
+  oldDiscountRupees: number;
+  oldQty: number;
+  nextQty: number;
+  newGrossPaise: number;
+}): number {
+  const oldDiscPaise = rupeesToPaise(params.oldDiscountRupees);
+  if (oldDiscPaise <= 0 || params.newGrossPaise <= 0) return 0;
+  const scaled = Math.round(
+    (oldDiscPaise * params.nextQty) / Math.max(1, params.oldQty)
+  );
+  return paiseToRupees(Math.min(params.newGrossPaise, Math.max(0, scaled)));
+}
+
+async function safeReadJson<T>(
+  res: Response
+): Promise<{ data: T | null; parseError: string | null }> {
+  try {
+    const text = await res.text();
+    if (!text.trim()) {
+      return {
+        data: null,
+        parseError: `Server returned an empty response (HTTP ${res.status}).`,
+      };
+    }
+    return { data: JSON.parse(text) as T, parseError: null };
+  } catch {
+    return {
+      data: null,
+      parseError: `Server returned an unreadable response (HTTP ${res.status}). Check your connection and try again.`,
+    };
+  }
 }
 
 export function BillingClient({
@@ -307,6 +342,17 @@ export function BillingClient({
     [bootstrap.customers, selectedCustomerId]
   );
 
+  const duplicatePhoneCustomer = useMemo(() => {
+    if (customerMode !== "new") return null;
+    const targetDigits = normalizePhoneForMatch(billCustomerPhone);
+    if (targetDigits.length < 6) return null;
+    return (
+      bootstrap.customers.find(
+        (c) => normalizePhoneForMatch(c.phone || "") === targetDigits
+      ) ?? null
+    );
+  }, [customerMode, billCustomerPhone, bootstrap.customers]);
+
   const filteredCustomers = useMemo(() => {
     const q = customerSearch.trim().toLowerCase();
     if (!q) return bootstrap.customers.slice(0, 12);
@@ -443,23 +489,35 @@ export function BillingClient({
   }, [bootstrap.catalogProducts]);
 
   // Authoritative formula mirror for instant POS preview (server still recalculates on POST)
-  const billCalculation = useMemo(() => {
+  const billPreview = useMemo<{
+    calc: ReturnType<typeof calculateWholesaleInvoicePaise> | null;
+    error: string | null;
+  }>(() => {
     if (setCart.length === 0 && looseCart.length === 0) {
-      return null;
+      return { calc: null, error: null };
     }
     try {
-      return calculateWholesaleInvoicePaise({
-        gstEnabled: bootstrap.shopSettings.gstEnabled,
-        taxMode: bootstrap.shopSettings.taxMode,
-        roundOffEnabled: bootstrap.shopSettings.roundOffEnabled,
-        isInterState,
-        sizeSetLines: setCart,
-        looseLines: looseCart,
-        billDiscountType,
-        billDiscountValue: Number(billDiscountValue || 0),
-      });
-    } catch {
-      return null;
+      return {
+        calc: calculateWholesaleInvoicePaise({
+          gstEnabled: bootstrap.shopSettings.gstEnabled,
+          taxMode: bootstrap.shopSettings.taxMode,
+          roundOffEnabled: bootstrap.shopSettings.roundOffEnabled,
+          isInterState,
+          sizeSetLines: setCart,
+          looseLines: looseCart,
+          billDiscountType,
+          billDiscountValue: Number(billDiscountValue || 0),
+        }),
+        error: null,
+      };
+    } catch (err) {
+      return {
+        calc: null,
+        error:
+          err instanceof Error
+            ? err.message
+            : "Invalid discount configuration. Please review discount values.",
+      };
     }
   }, [
     setCart,
@@ -471,6 +529,8 @@ export function BillingClient({
     billDiscountType,
     billDiscountValue,
   ]);
+  const billCalculation = billPreview.calc;
+  const billCalculationError = billPreview.error;
 
   const grandTotalPaise = billCalculation?.grandTotalPaise ?? 0;
   const amountReceivedPaise =
@@ -629,17 +689,35 @@ export function BillingClient({
     }
   }
 
-  function handleSelectAllSetColors() {
-    if (!activeProduct) return;
-    const withSets = activeProduct.colors
-      .filter((c) => c.sizeSets.length > 0)
+  const compatibleSetColorNames = useMemo(() => {
+    if (!activeProduct) return [];
+    const targetName = activeSizeSet?.setName.trim().toLowerCase();
+    return activeProduct.colors
+      .filter((c) =>
+        targetName
+          ? c.sizeSets.some(
+              (s) => s.setName.trim().toLowerCase() === targetName
+            )
+          : c.sizeSets.length > 0
+      )
       .map((c) => c.color);
-    if (withSets.length === 0) return;
-    setSelectedSetColors(withSets);
-    setSelectedColor(withSets[0]);
-    const firstOpt = activeProduct.colors.find((c) => c.color === withSets[0]);
-    if (!activeSizeSet && firstOpt?.sizeSets[0]) {
-      setSelectedSizeSetId(firstOpt.sizeSets[0]._id);
+  }, [activeProduct, activeSizeSet]);
+
+  function handleSelectAllSetColors() {
+    if (!activeProduct || compatibleSetColorNames.length === 0) return;
+    setSelectedSetColors(compatibleSetColorNames);
+    if (
+      !compatibleSetColorNames.some(
+        (c) => c.toLowerCase() === selectedColor.toLowerCase()
+      )
+    ) {
+      setSelectedColor(compatibleSetColorNames[0]);
+      const firstOpt = activeProduct.colors.find(
+        (c) => c.color === compatibleSetColorNames[0]
+      );
+      if (!activeSizeSet && firstOpt?.sizeSets[0]) {
+        setSelectedSizeSetId(firstOpt.sizeSets[0]._id);
+      }
     }
   }
 
@@ -1080,47 +1158,100 @@ export function BillingClient({
     syncPaymentAmountIfNeeded(next, looseCart);
   }
 
+  function getMaxSetsForCartLine(target: DraftSetLine): number {
+    if (target.variantBreakdown.length === 0) return Number.POSITIVE_INFINITY;
+    let maxAllowed = Number.POSITIVE_INFINITY;
+    for (const vb of target.variantBreakdown) {
+      const liveStock = variantStockById[vb.productVariantId] ?? 0;
+      const otherQueued =
+        (queuedQtyByVariantId[vb.productVariantId] ?? 0) -
+        vb.qtyPerSet * target.setCount;
+      const availForThisLine = Math.max(0, liveStock - otherQueued);
+      const possible = Math.floor(
+        availForThisLine / Math.max(1, vb.qtyPerSet)
+      );
+      if (possible < maxAllowed) maxAllowed = possible;
+    }
+    return maxAllowed;
+  }
+
   function handleUpdateSetLineCount(uid: string, nextSetCount: number) {
     const target = setCart.find((l) => l.uid === uid);
     if (!target) return;
     const cleanNext = Math.trunc(nextSetCount);
     if (cleanNext < 1) return;
 
-    if (cleanNext > target.setCount && target.variantBreakdown.length > 0) {
-      let maxAllowed = Number.POSITIVE_INFINITY;
-      for (const vb of target.variantBreakdown) {
-        const liveStock = variantStockById[vb.productVariantId] ?? 0;
-        const otherQueued =
-          (queuedQtyByVariantId[vb.productVariantId] ?? 0) -
-          vb.qtyPerSet * target.setCount;
-        const availForThisLine = Math.max(0, liveStock - otherQueued);
-        const possible = Math.floor(
-          availForThisLine / Math.max(1, vb.qtyPerSet)
-        );
-        if (possible < maxAllowed) maxAllowed = possible;
-      }
-      if (Number.isFinite(maxAllowed) && cleanNext > maxAllowed) {
-        toast({
-          title: `Insufficient stock for ${target.color}`,
-          description: `Maximum ${maxAllowed} complete set(s) available for ${target.color} (${target.setName}).`,
-          variant: "error",
-        });
-        return;
-      }
+    const maxAllowed = getMaxSetsForCartLine(target);
+    if (
+      cleanNext > target.setCount &&
+      Number.isFinite(maxAllowed) &&
+      cleanNext > maxAllowed
+    ) {
+      toast({
+        title: `Insufficient stock for ${target.color}`,
+        description: `Maximum ${maxAllowed} complete set(s) available for ${target.color} (${target.setName}).`,
+        variant: "error",
+      });
+      return;
     }
 
     const next = setCart.map((l) => {
       if (l.uid !== uid) return l;
       const newGrossPaise = l.setRatePaise * cleanNext;
-      const clampedDiscountValue =
-        l.discountType === "FIXED" &&
-        rupeesToPaise(l.discountValue) > newGrossPaise
-          ? paiseToRupees(newGrossPaise)
+      const nextDiscountValue =
+        l.discountType === "FIXED"
+          ? scaleFixedDiscountRupees({
+              oldDiscountRupees: l.discountValue,
+              oldQty: l.setCount,
+              nextQty: cleanNext,
+              newGrossPaise,
+            })
           : l.discountValue;
-      return { ...l, setCount: cleanNext, discountValue: clampedDiscountValue };
+      return { ...l, setCount: cleanNext, discountValue: nextDiscountValue };
     });
     setSetCart(next);
     syncPaymentAmountIfNeeded(next, looseCart);
+  }
+
+  function getMaxQtyForLooseLine(target: DraftLooseLine): number {
+    const liveStock = variantStockById[target.productVariantId] ?? 0;
+    const otherQueued =
+      (queuedQtyByVariantId[target.productVariantId] ?? 0) - target.quantity;
+    return Math.max(0, liveStock - otherQueued);
+  }
+
+  function handleUpdateLooseLineQty(uid: string, nextQty: number) {
+    const target = looseCart.find((l) => l.uid === uid);
+    if (!target) return;
+    const cleanNext = Math.trunc(nextQty);
+    if (cleanNext < 1) return;
+
+    const maxAllowed = getMaxQtyForLooseLine(target);
+    if (cleanNext > target.quantity && cleanNext > maxAllowed) {
+      toast({
+        title: "Insufficient stock",
+        description: `${target.sku} (${target.size}) has maximum ${maxAllowed} piece(s) available.`,
+        variant: "error",
+      });
+      return;
+    }
+
+    const next = looseCart.map((l) => {
+      if (l.uid !== uid) return l;
+      const newGrossPaise = l.ratePerPiecePaise * cleanNext;
+      const nextDiscountValue =
+        l.discountType === "FIXED"
+          ? scaleFixedDiscountRupees({
+              oldDiscountRupees: l.discountValue,
+              oldQty: l.quantity,
+              nextQty: cleanNext,
+              newGrossPaise,
+            })
+          : l.discountValue;
+      return { ...l, quantity: cleanNext, discountValue: nextDiscountValue };
+    });
+    setLooseCart(next);
+    syncPaymentAmountIfNeeded(setCart, next);
   }
 
   function handleRemoveLooseLine(uid: string) {
@@ -1276,17 +1407,49 @@ export function BillingClient({
                 : bootstrap.shopSettings.stateCode || "27",
           }),
         });
-        const custData = await custRes.json();
-        if (!custRes.ok || !custData.customer?._id) {
+        const custParsed = await safeReadJson<{
+          customer?: CustomerDTO;
+          error?: string;
+        }>(custRes);
+        const custData = custParsed.data;
+        if (!custRes.ok || !custData?.customer?._id) {
           toast({
             title: "Could not save customer",
             description:
-              custData.error || "Check customer details and try again.",
+              custData?.error ||
+              custParsed.parseError ||
+              "Check customer details and try again.",
             variant: "error",
           });
           return;
         }
-        targetCustomerId = custData.customer._id;
+        const createdCustomer = custData.customer;
+        const createdOption: BillingCustomerOptionDTO = {
+          _id: createdCustomer._id,
+          customerCode: createdCustomer.customerCode,
+          shopName: createdCustomer.shopName,
+          ownerName: createdCustomer.ownerName,
+          phone: createdCustomer.phone,
+          village: createdCustomer.village,
+          city: createdCustomer.city,
+          district: createdCustomer.district,
+          address: createdCustomer.address,
+          state: createdCustomer.state,
+          stateCode: createdCustomer.stateCode,
+          gstin: createdCustomer.gstin,
+          creditLimitPaise: createdCustomer.creditLimitPaise,
+          paymentTermsDays: createdCustomer.paymentTermsDays,
+          outstandingBalancePaise: createdCustomer.outstandingBalancePaise,
+        };
+        setBootstrap((prev) => ({
+          ...prev,
+          customers: prev.customers.some((c) => c._id === createdOption._id)
+            ? prev.customers
+            : [createdOption, ...prev.customers],
+        }));
+        setCustomerMode("existing");
+        setSelectedCustomerId(createdCustomer._id);
+        targetCustomerId = createdCustomer._id;
       }
 
       const res = await fetch("/api/billing/invoices", {
@@ -1330,24 +1493,38 @@ export function BillingClient({
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
+      const invParsed = await safeReadJson<{
+        invoice?: SalesInvoiceDTO;
+        error?: string;
+      }>(res);
+      const data = invParsed.data;
+      if (!res.ok || !data?.invoice) {
         toast({
           title: "Could not save invoice",
-          description: data.error || "Please review stock and billing details.",
+          description:
+            data?.error ||
+            invParsed.parseError ||
+            "Please review stock and billing details.",
           variant: "error",
         });
         return;
       }
 
       // Only mark saved after MongoDB transaction succeeded!
-      setConfirmedInvoice(data.invoice as SalesInvoiceDTO);
+      setConfirmedInvoice(data.invoice);
       toast({
         title: `Invoice ${data.invoice.invoiceNumber} created`,
         description: `Saved ${data.invoice.totalPieces} shirt pcs for ${data.invoice.customerName}.`,
         variant: "success",
       });
       await refreshBootstrapAndHistory(targetCustomerId);
+    } catch {
+      toast({
+        title: "Could not save the invoice",
+        description:
+          "Could not save the invoice. Check your connection and try again.",
+        variant: "error",
+      });
     } finally {
       setSaving(false);
     }
@@ -1390,11 +1567,30 @@ export function BillingClient({
       const res = await fetch(`/api/billing/invoices?${qs.toString()}`, {
         cache: "no-store",
       });
-      const data = await res.json();
-      if (res.ok) {
-        setInvoices(data.invoices ?? []);
-        if (data.summary) setInvoiceSummary(data.summary);
+      const parsed = await safeReadJson<{
+        invoices?: SalesInvoiceDTO[];
+        summary?: typeof invoiceSummary;
+        error?: string;
+      }>(res);
+      if (!res.ok || !parsed.data) {
+        toast({
+          title: "Could not load invoice history",
+          description:
+            parsed.data?.error ||
+            parsed.parseError ||
+            "Check your connection and try again.",
+          variant: "error",
+        });
+        return;
       }
+      setInvoices(parsed.data.invoices ?? []);
+      if (parsed.data.summary) setInvoiceSummary(parsed.data.summary);
+    } catch {
+      toast({
+        title: "Could not load invoice history",
+        description: "Check your connection and try again.",
+        variant: "error",
+      });
     } finally {
       setHistLoading(false);
     }
@@ -1799,6 +1995,24 @@ export function BillingClient({
                             className="h-9 bg-white text-xs"
                           />
                         </div>
+
+                        {duplicatePhoneCustomer && (
+                          <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#F5D399] bg-[#FFF8EB] px-2.5 py-2 text-[11px] text-[#8A5300]">
+                            <span>
+                              A customer with this mobile already exists:{" "}
+                              <strong>{duplicatePhoneCustomer.shopName}</strong>.
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleSelectCustomer(duplicatePhoneCustomer)
+                              }
+                              className="cursor-pointer font-semibold text-[#1B679D] underline hover:text-[#144F7A]"
+                            >
+                              Use existing?
+                            </button>
+                          </div>
+                        )}
                       </div>
 
                       {bootstrap.shopSettings.gstEnabled && (
@@ -1901,26 +2115,21 @@ export function BillingClient({
                           </div>
                           <div className="flex flex-wrap items-center gap-2">
                             {saleMode === "SET" &&
-                              activeProduct.colors.filter(
-                                (c) => c.sizeSets.length > 0
-                              ).length > 1 && (
+                              compatibleSetColorNames.length > 1 && (
                                 <>
-                                  {selectedSetColors.length <
-                                    activeProduct.colors.filter(
-                                      (c) => c.sizeSets.length > 0
-                                    ).length && (
+                                  {compatibleSetColorNames.some(
+                                    (cn) =>
+                                      !selectedSetColors.some(
+                                        (sc) =>
+                                          sc.toLowerCase() === cn.toLowerCase()
+                                      )
+                                  ) && (
                                     <button
                                       type="button"
                                       onClick={handleSelectAllSetColors}
                                       className="cursor-pointer rounded-md border border-[#BFE0F5] bg-[#EAF5FC] px-2 py-0.5 text-[11px] font-semibold text-[#1B679D] hover:bg-[#D7ECFA]"
                                     >
-                                      Select All (
-                                      {
-                                        activeProduct.colors.filter(
-                                          (c) => c.sizeSets.length > 0
-                                        ).length
-                                      }
-                                      )
+                                      Select All ({compatibleSetColorNames.length})
                                     </button>
                                   )}
                                   {selectedSetColors.length > 1 && (
@@ -2105,12 +2314,12 @@ export function BillingClient({
                                         size="icon"
                                         variant="outline"
                                         aria-label="Decrease sets"
+                                        disabled={parsedSetCount <= 1}
                                         onClick={() => {
                                           const nextVal = String(
                                             Math.max(1, parsedSetCount - 1)
                                           );
                                           setSetCountInput(nextVal);
-                                          setSetCountsByColor({});
                                         }}
                                       >
                                         <Minus className="h-3.5 w-3.5" />
@@ -2122,7 +2331,6 @@ export function BillingClient({
                                         value={setCountInput}
                                         onChange={(e) => {
                                           setSetCountInput(e.target.value);
-                                          setSetCountsByColor({});
                                         }}
                                         className="text-center font-semibold tabular-nums"
                                       />
@@ -2131,12 +2339,15 @@ export function BillingClient({
                                         size="icon"
                                         variant="outline"
                                         aria-label="Increase sets"
+                                        disabled={
+                                          parsedSetCount >=
+                                          activeSetRemainingSets
+                                        }
                                         onClick={() => {
                                           const nextVal = String(
                                             parsedSetCount + 1
                                           );
                                           setSetCountInput(nextVal);
-                                          setSetCountsByColor({});
                                         }}
                                       >
                                         <Plus className="h-3.5 w-3.5" />
@@ -2642,20 +2853,33 @@ export function BillingClient({
                 title="3. Bill Items"
                 description="Size sets and loose sizes queued for this wholesale invoice."
               >
-                {!billCalculation ||
-                (billCalculation.sizeSetLines.length === 0 &&
-                  billCalculation.looseLines.length === 0) ? (
+                {setCart.length === 0 && looseCart.length === 0 ? (
                   <EmptyState
                     icon={<ShoppingCart className="h-6 w-6" />}
                     title="No shirts added to this bill yet"
                     description="Use Section 2 above to add a Complete Size Set or Loose Sizes."
                   />
+                ) : !billCalculation ? (
+                  <div className="rounded-xl border border-[#F3C6C5] bg-[#FDF2F2] p-4 text-xs text-[#A93532]">
+                    <p className="flex items-center gap-1.5 font-semibold">
+                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                      Unable to calculate bill totals
+                    </p>
+                    <p className="mt-1">
+                      {billCalculationError ||
+                        "Review bill or line discount values in Section 4."}
+                    </p>
+                  </div>
                 ) : (
                   <>
                     {/* Mobile Cards (< md) */}
                     <div className="space-y-2.5 md:hidden">
                       {billCalculation.sizeSetLines.map((line, idx) => {
-                        const draftUid = setCart[idx]?.uid;
+                        const draftLine = setCart[idx];
+                        const draftUid = draftLine?.uid;
+                        const maxSets = draftLine
+                          ? getMaxSetsForCartLine(draftLine)
+                          : Number.POSITIVE_INFINITY;
                         const taxPaise =
                           line.cgstPaise + line.sgstPaise + line.igstPaise;
                         return (
@@ -2698,6 +2922,7 @@ export function BillingClient({
                                       size="icon"
                                       variant="outline"
                                       aria-label={`Increase bill sets for ${line.color}`}
+                                      disabled={line.setCount >= maxSets}
                                       onClick={() =>
                                         handleUpdateSetLineCount(
                                           draftUid,
@@ -2759,7 +2984,11 @@ export function BillingClient({
                       })}
 
                       {billCalculation.looseLines.map((line, idx) => {
-                        const draftUid = looseCart[idx]?.uid;
+                        const draftLine = looseCart[idx];
+                        const draftUid = draftLine?.uid;
+                        const maxLooseQty = draftLine
+                          ? getMaxQtyForLooseLine(draftLine)
+                          : Number.POSITIVE_INFINITY;
                         const taxPaise =
                           line.cgstPaise + line.sgstPaise + line.igstPaise;
                         return (
@@ -2776,6 +3005,45 @@ export function BillingClient({
                                   {line.color} • Loose Size {line.size} (
                                   {line.quantity} pcs)
                                 </p>
+                                {draftUid && (
+                                  <div className="mt-1.5 inline-flex items-center gap-1.5">
+                                    <Button
+                                      type="button"
+                                      size="icon"
+                                      variant="outline"
+                                      aria-label={`Decrease quantity for ${line.sku}`}
+                                      disabled={line.quantity <= 1}
+                                      onClick={() =>
+                                        handleUpdateLooseLineQty(
+                                          draftUid,
+                                          line.quantity - 1
+                                        )
+                                      }
+                                      className="h-7 w-7"
+                                    >
+                                      <Minus className="h-3 w-3" />
+                                    </Button>
+                                    <span className="min-w-[2.25rem] text-center font-semibold tabular-nums text-[#243447]">
+                                      {line.quantity} pcs
+                                    </span>
+                                    <Button
+                                      type="button"
+                                      size="icon"
+                                      variant="outline"
+                                      aria-label={`Increase quantity for ${line.sku}`}
+                                      disabled={line.quantity >= maxLooseQty}
+                                      onClick={() =>
+                                        handleUpdateLooseLineQty(
+                                          draftUid,
+                                          line.quantity + 1
+                                        )
+                                      }
+                                      className="h-7 w-7"
+                                    >
+                                      <Plus className="h-3 w-3" />
+                                    </Button>
+                                  </div>
+                                )}
                               </div>
                               <Button
                                 type="button"
@@ -2858,7 +3126,11 @@ export function BillingClient({
                         </thead>
                         <tbody className="divide-y divide-[#E4ECF2]">
                           {billCalculation.sizeSetLines.map((line, idx) => {
-                            const draftUid = setCart[idx]?.uid;
+                            const draftLine = setCart[idx];
+                            const draftUid = draftLine?.uid;
+                            const maxSets = draftLine
+                              ? getMaxSetsForCartLine(draftLine)
+                              : Number.POSITIVE_INFINITY;
                             const taxPaise =
                               line.cgstPaise + line.sgstPaise + line.igstPaise;
                             return (
@@ -2907,13 +3179,14 @@ export function BillingClient({
                                       <button
                                         type="button"
                                         aria-label={`Increase bill sets for ${line.color}`}
+                                        disabled={line.setCount >= maxSets}
                                         onClick={() =>
                                           handleUpdateSetLineCount(
                                             draftUid,
                                             line.setCount + 1
                                           )
                                         }
-                                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#E4ECF2] bg-white text-[#243447] hover:bg-[#F7FAFC]"
+                                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#E4ECF2] bg-white text-[#243447] hover:bg-[#F7FAFC] disabled:opacity-40"
                                       >
                                         <Plus className="h-3 w-3" />
                                       </button>
@@ -2958,7 +3231,11 @@ export function BillingClient({
                           })}
 
                           {billCalculation.looseLines.map((line, idx) => {
-                            const draftUid = looseCart[idx]?.uid;
+                            const draftLine = looseCart[idx];
+                            const draftUid = draftLine?.uid;
+                            const maxLooseQty = draftLine
+                              ? getMaxQtyForLooseLine(draftLine)
+                              : Number.POSITIVE_INFINITY;
                             const taxPaise =
                               line.cgstPaise + line.sgstPaise + line.igstPaise;
                             return (
@@ -2986,7 +3263,43 @@ export function BillingClient({
                                   —
                                 </td>
                                 <td className="whitespace-nowrap px-2.5 py-2 text-right font-semibold tabular-nums">
-                                  {line.quantity}
+                                  {draftUid ? (
+                                    <div className="inline-flex items-center justify-end gap-1">
+                                      <button
+                                        type="button"
+                                        aria-label={`Decrease quantity for ${line.sku}`}
+                                        disabled={line.quantity <= 1}
+                                        onClick={() =>
+                                          handleUpdateLooseLineQty(
+                                            draftUid,
+                                            line.quantity - 1
+                                          )
+                                        }
+                                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#E4ECF2] bg-white text-[#243447] hover:bg-[#F7FAFC] disabled:opacity-40"
+                                      >
+                                        <Minus className="h-3 w-3" />
+                                      </button>
+                                      <span className="min-w-[1.5rem] text-center font-semibold tabular-nums text-[#243447]">
+                                        {line.quantity}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        aria-label={`Increase quantity for ${line.sku}`}
+                                        disabled={line.quantity >= maxLooseQty}
+                                        onClick={() =>
+                                          handleUpdateLooseLineQty(
+                                            draftUid,
+                                            line.quantity + 1
+                                          )
+                                        }
+                                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#E4ECF2] bg-white text-[#243447] hover:bg-[#F7FAFC] disabled:opacity-40"
+                                      >
+                                        <Plus className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    line.quantity
+                                  )}
                                 </td>
                                 <td className="whitespace-nowrap px-2.5 py-2 text-right tabular-nums">
                                   {formatPaiseINR(line.ratePerPiecePaise)}
@@ -3035,36 +3348,45 @@ export function BillingClient({
               >
                 <div className="space-y-4">
                   {/* Overall Bill Discount */}
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div className="space-y-1">
-                      <Label className="text-xs">Bill Discount</Label>
-                      <NativeSelect
-                        value={billDiscountType}
-                        onChange={(e) => {
-                          setBillDiscountType(
-                            e.target.value as BillingDiscountType
-                          );
-                          if (e.target.value === "NONE") {
-                            setBillDiscountValue("0");
-                          }
-                        }}
-                      >
-                        <option value="NONE">No Extra Discount</option>
-                        <option value="FIXED">Flat Bill Discount (₹)</option>
-                        <option value="PERCENT">Bill Discount (%)</option>
-                      </NativeSelect>
+                  <div className="space-y-1.5">
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="space-y-1">
+                        <Label className="text-xs">Bill Discount</Label>
+                        <NativeSelect
+                          value={billDiscountType}
+                          onChange={(e) => {
+                            setBillDiscountType(
+                              e.target.value as BillingDiscountType
+                            );
+                            if (e.target.value === "NONE") {
+                              setBillDiscountValue("0");
+                            }
+                          }}
+                        >
+                          <option value="NONE">No Extra Discount</option>
+                          <option value="FIXED">Flat Bill Discount (₹, per bill)</option>
+                          <option value="PERCENT">Bill Discount (%)</option>
+                        </NativeSelect>
+                      </div>
+                      <div className="space-y-1">
+                        <Label className="text-xs">Discount Value</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          step="0.01"
+                          disabled={billDiscountType === "NONE"}
+                          value={billDiscountValue}
+                          onChange={(e) => setBillDiscountValue(e.target.value)}
+                          aria-invalid={Boolean(billCalculationError)}
+                        />
+                      </div>
                     </div>
-                    <div className="space-y-1">
-                      <Label className="text-xs">Discount Value</Label>
-                      <Input
-                        type="number"
-                        min={0}
-                        step="0.01"
-                        disabled={billDiscountType === "NONE"}
-                        value={billDiscountValue}
-                        onChange={(e) => setBillDiscountValue(e.target.value)}
-                      />
-                    </div>
+                    {billCalculationError && (
+                      <p className="flex items-center gap-1.5 text-xs font-medium text-[#D9534F]">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        {billCalculationError}
+                      </p>
+                    )}
                   </div>
 
                   {/* Summary Breakdown */}
@@ -3142,7 +3464,7 @@ export function BillingClient({
                         </div>
                       )}
                       <div className="flex justify-between">
-                        <span className="text-[#718096]">Grand Total</span>
+                        <span className="text-[#718096]">Total (before round-off)</span>
                         <span className="font-medium text-[#243447]">
                           {formatPaiseINR(
                             billCalculation?.exactTotalPaise ?? 0
@@ -3157,7 +3479,7 @@ export function BillingClient({
                         </span>
                       </div>
                       <div className="flex justify-between border-t border-[#CBD8E3] pt-2 text-base font-bold text-[#243447]">
-                        <span>Final Payable</span>
+                        <span>Grand Total (Payable)</span>
                         <span className="text-[#1B679D]">
                           {formatPaiseINR(grandTotalPaise)}
                         </span>
@@ -3334,9 +3656,18 @@ export function BillingClient({
                     {balanceDuePaise < 0 && (
                       <p className="flex items-center gap-1.5 text-xs text-[#D9534F]">
                         <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                        Amount received cannot exceed the Final Payable total.
+                        Amount received cannot exceed the Grand Total (Payable).
                       </p>
                     )}
+
+                    {!billCalculation &&
+                      (setCart.length > 0 || looseCart.length > 0) &&
+                      billCalculationError && (
+                        <p className="flex items-center gap-1.5 text-xs font-medium text-[#D9534F]">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                          {billCalculationError}
+                        </p>
+                      )}
 
                     <Button
                       type="button"
