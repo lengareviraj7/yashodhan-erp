@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useId, useMemo, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FilePlus2,
   FileText,
+  Loader2,
   Printer,
   Receipt,
   RotateCcw,
@@ -19,6 +20,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { StatusBadge } from "@/components/shared/status-badge";
+import { useToast } from "@/components/ui/toast";
+import { downloadInvoiceElementAsPdf } from "@/lib/invoice-pdf";
 import { ReturnProductDialog } from "@/components/billing/return-product-dialog";
 import { RestoreInvoiceDialog } from "@/components/billing/restore-invoice-dialog";
 import { mergePrintSetLines } from "@/lib/domain/product-pricing";
@@ -150,8 +153,11 @@ export function InvoicePrintView({
   onRestored,
 }: InvoicePrintViewProps) {
   const router = useRouter();
+  const { toast } = useToast();
   const [returnOpen, setReturnOpen] = useState(false);
   const [restoreOpen, setRestoreOpen] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const invoiceArticleRef = useRef<HTMLElement | null>(null);
   const settingsFmt = shopSettings.defaultPrintFormat;
   const fallbackFmt: PrintFormatOption =
     settingsFmt === "THERMAL_80" || settingsFmt === "A4"
@@ -178,7 +184,7 @@ export function InvoicePrintView({
     };
   }, [pageCssRule, styleElementId]);
 
-  function triggerBrowserPrint(mode: "print" | "pdf") {
+  function triggerBrowserPrint() {
     const styleId = `vf-invoice-page-rule-${styleElementId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
     let styleEl = document.getElementById(styleId) as HTMLStyleElement | null;
     if (!styleEl) {
@@ -189,14 +195,7 @@ export function InvoicePrintView({
     styleEl.textContent = getPageCssRule(printFormat);
 
     const prevTitle = document.title;
-    if (mode === "pdf") {
-      const safeShop = invoice.customerName
-        .replace(/[^a-zA-Z0-9]+/g, "_")
-        .replace(/^_+|_+$/g, "");
-      document.title = `${invoice.invoiceNumber}${safeShop ? `_${safeShop}` : ""}`;
-    } else {
-      document.title = `${invoice.invoiceNumber} — ${shopSettings.companyName}`;
-    }
+    document.title = `${invoice.invoiceNumber} — ${shopSettings.companyName}`;
 
     const restoreTitle = () => {
       document.title = prevTitle;
@@ -207,6 +206,41 @@ export function InvoicePrintView({
     window.requestAnimationFrame(() => {
       window.print();
     });
+  }
+
+  async function handleDownloadPdf() {
+    if (downloadingPdf) return;
+    const articleEl = invoiceArticleRef.current;
+    if (!articleEl) {
+      toast({
+        variant: "error",
+        title: "Invoice preview is not ready yet",
+      });
+      return;
+    }
+
+    setDownloadingPdf(true);
+    try {
+      const filename = await downloadInvoiceElementAsPdf({
+        element: articleEl,
+        format: printFormat,
+        invoiceNumber: invoice.invoiceNumber,
+        customerName: invoice.customerName,
+      });
+      toast({
+        variant: "success",
+        title: `Downloaded ${filename}`,
+      });
+    } catch (error) {
+      console.error("Failed to download invoice PDF:", error);
+      toast({
+        variant: "error",
+        title: "Could not generate PDF",
+        description: "Please try again or use Print Invoice.",
+      });
+    } finally {
+      setDownloadingPdf(false);
+    }
   }
 
   useEffect(() => {
@@ -589,7 +623,7 @@ export function InvoicePrintView({
             <Button
               type="button"
               size="sm"
-              onClick={() => triggerBrowserPrint("print")}
+              onClick={() => triggerBrowserPrint()}
               className="min-h-10"
             >
               <Printer className="h-4 w-4" />
@@ -599,11 +633,16 @@ export function InvoicePrintView({
               type="button"
               size="sm"
               variant="outline"
-              onClick={() => triggerBrowserPrint("pdf")}
+              disabled={downloadingPdf}
+              onClick={() => void handleDownloadPdf()}
               className="min-h-10"
             >
-              <Download className="h-4 w-4" />
-              Save as PDF
+              {downloadingPdf ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Download className="h-4 w-4" />
+              )}
+              {downloadingPdf ? "Saving PDF..." : "Save as PDF"}
             </Button>
 
             {!isDedicatedPrintPage && (
@@ -733,6 +772,7 @@ export function InvoicePrintView({
           /* FORMAT 0 (DEFAULT): YASHODHAN WHOLESALER PRINT TEMPLATE (A4)    */
           /* --------------------------------------------------------------- */
           <article
+            ref={invoiceArticleRef}
             aria-label={`Wholesale invoice ${invoice.invoiceNumber} (Yashodhan Wholesaler Bill)`}
             data-print-format="CLASSIC"
             className="print-container mx-auto w-[794px] max-w-none bg-white font-sans text-[11px] leading-snug text-[#1F2937] shadow-[0_2px_10px_rgba(31,42,55,0.08)] sm:w-full sm:max-w-[210mm] print:w-full print:max-w-none print:text-[10px] print:shadow-none"
@@ -1096,6 +1136,7 @@ export function InvoicePrintView({
           /* FORMAT 3: 80MM THERMAL RECEIPT FORMAT                           */
           /* --------------------------------------------------------------- */
           <article
+            ref={invoiceArticleRef}
             aria-label={`Wholesale invoice ${invoice.invoiceNumber} (80mm thermal)`}
             data-print-format="THERMAL_80"
             className="print-container mx-auto w-[302px] max-w-full rounded-lg border border-[#D6EAF8] bg-white p-3 text-[11px] leading-snug text-[#1B2634] shadow-[0_1px_3px_rgba(27,38,52,0.08)] print:w-full print:max-w-[75mm] print:text-[9.5px]"
@@ -1406,6 +1447,7 @@ export function InvoicePrintView({
           /* FORMAT 1 (DEFAULT): A5 PORTRAIT & FORMAT 2: A4 PORTRAIT         */
           /* --------------------------------------------------------------- */
           <article
+            ref={invoiceArticleRef}
             aria-label={`Wholesale invoice ${invoice.invoiceNumber} (${printFormat})`}
             data-print-format={printFormat}
             className={`print-container mx-auto rounded-lg border border-[#D6EAF8] bg-white text-[#1B2634] shadow-[0_1px_3px_rgba(27,38,52,0.06)] print:w-full print:max-w-none ${

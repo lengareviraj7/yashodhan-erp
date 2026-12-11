@@ -33,6 +33,10 @@ import {
   mergePrintSetLines,
   normalizePhoneForMatch,
 } from "@/lib/domain/product-pricing";
+import {
+  buildInvoicePdfFilename,
+  computePdfPageLayout,
+} from "@/lib/invoice-pdf";
 import { POST as customersPost } from "@/app/api/customers/route";
 import { GET as billingBootstrapGet } from "@/app/api/billing/bootstrap/route";
 import {
@@ -1760,5 +1764,38 @@ describe("Wholesale Billing / POS Module", () => {
     // Printed discount % in classicRows is derived from summed discount / summed gross (3.6%), not Black's 3.5%
     const derivedDiscPct = `${(((row.lineDiscountPaise ?? 0) * 100) / row.grossAmountPaise).toFixed(1).replace(/\.0$/, "")}%`;
     expect(derivedDiscPct).toBe("3.6%");
+  });
+
+  it("computes direct-download PDF filenames and page layouts for all print formats", () => {
+    expect(buildInvoicePdfFilename("VFL-2026-0011", "Viraj & Sons")).toBe(
+      "VFL-2026-0011_Viraj_Sons.pdf"
+    );
+    expect(buildInvoicePdfFilename("VFL-2026-0012", "")).toBe(
+      "VFL-2026-0012.pdf"
+    );
+
+    // Classic & A4 single-page invoice fits cleanly inside A4 (210x297mm)
+    const classicSingle = computePdfPageLayout("CLASSIC", 1588, 2246);
+    expect(classicSingle.pageWidthMm).toBe(210);
+    expect(classicSingle.pageHeightMm).toBe(297);
+    expect(classicSingle.slices).toHaveLength(1);
+    expect(classicSingle.slices[0].destHeightMm).toBeLessThanOrEqual(
+      classicSingle.contentHeightMm
+    );
+
+    // Tall A5 invoice paginates into multiple A5 (148x210mm) slices covering full height
+    const a5Multi = computePdfPageLayout("A5", 1120, 4200);
+    expect(a5Multi.pageWidthMm).toBe(148);
+    expect(a5Multi.pageHeightMm).toBe(210);
+    expect(a5Multi.slices.length).toBeGreaterThan(1);
+    expect(
+      a5Multi.slices.reduce((sum, slice) => sum + slice.sourceHeightPx, 0)
+    ).toBe(4200);
+
+    // 80mm thermal receipt uses an 80mm single continuous page
+    const thermal = computePdfPageLayout("THERMAL_80", 604, 1800);
+    expect(thermal.pageWidthMm).toBe(80);
+    expect(thermal.pageHeightMm).toBeGreaterThan(200);
+    expect(thermal.slices).toHaveLength(1);
   });
 });
