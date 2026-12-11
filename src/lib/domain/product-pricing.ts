@@ -17,6 +17,7 @@ export interface ProductVariantInput {
   size: string;
   sku?: string;
   openingStock?: number;
+  adjustedStock?: number;
   currentStock?: number;
   unitCost: number;
   wholesalePrice: number;

@@ -144,6 +144,7 @@ export const productVariantSpecSchema = z.object({
   size: z.string().trim().toUpperCase().min(1, "Size is required").max(16),
   sku: z.string().trim().toUpperCase().min(2).max(64).optional(),
   openingStock: z.number().int().min(0).max(1000000).optional(),
+  adjustedStock: z.number().int().min(0).max(1000000).optional(),
   currentStock: z.number().optional(),
   unitCost: z.number().min(0).max(500000),
   wholesalePrice: z.number().min(0).max(500000),

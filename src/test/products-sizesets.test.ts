@@ -777,4 +777,128 @@ describe("Product Catalog, Variant SKU Matrix, Configurable Sizes & Size Set Man
     const softDelProdJson = await softDelProdRes.json();
     expect(softDelProdJson.product.status).toBe("ARCHIVED");
   });
+
+  it("allows direct audited stock adjustment on PATCH /api/products/[id] via adjustedStock while preserving inline Size Set creation", async () => {
+    const { admin } = await seedAdminAndStaff();
+    setSessionForUser(admin);
+
+    // 1. Create a new product WITH inline Size Set in one single POST payload
+    const createRes = await productsPost(
+      new Request("http://localhost/api/products", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: "Oxford Sleeve Pattern",
+          styleCode: "OSP01",
+          fabricType: "Cotton Oxford",
+          colors: ["Black"],
+          variants: [
+            {
+              color: "Black",
+              size: "M",
+              sku: "OSP01-BLK-M",
+              openingStock: 5,
+              unitCost: 260,
+              wholesalePrice: 320,
+            },
+            {
+              color: "Black",
+              size: "L",
+              sku: "OSP01-BLK-L",
+              openingStock: 5,
+              unitCost: 260,
+              wholesalePrice: 320,
+            },
+            {
+              color: "Black",
+              size: "XL",
+              sku: "OSP01-BLK-XL",
+              openingStock: 5,
+              unitCost: 260,
+              wholesalePrice: 320,
+            },
+          ],
+          sizeSets: [
+            {
+              name: "Standard Set",
+              code: "OSP01-BLK-STD",
+              color: "Black",
+              items: [
+                { size: "M", qty: 1 },
+                { size: "L", qty: 1 },
+                { size: "XL", qty: 1 },
+              ],
+              isDefault: true,
+            },
+          ],
+        }),
+      })
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()).product;
+    expect(created.sizeSets).toHaveLength(1);
+    expect(created.availableCompleteSets).toBe(5);
+
+    // 2. Directly edit stock on existing variants via PATCH (+3 on M -> 8, -2 on L -> 3)
+    const editRes = await productPatch(
+      new NextRequest(`http://localhost/api/products/${created._id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          styleCode: "OSP01",
+          name: "Oxford Sleeve Pattern",
+          fabricType: "Cotton Oxford",
+          status: "ACTIVE",
+          colors: ["Black"],
+          variants: created.variants.map(
+            (v: {
+              _id: string;
+              color: string;
+              size: string;
+              sku: string;
+              costPricePaise: number;
+              wholesaleRatePaise: number;
+              minStockLevel: number;
+              currentStock: number;
+            }) => ({
+              _id: v._id,
+              color: v.color,
+              size: v.size,
+              sku: v.sku,
+              adjustedStock:
+                v.size === "M" ? 8 : v.size === "L" ? 3 : v.currentStock,
+              unitCost: v.costPricePaise / 100,
+              wholesalePrice: v.wholesaleRatePaise / 100,
+              minStockLevel: v.minStockLevel,
+            })
+          ),
+        }),
+      }),
+      { params: Promise.resolve({ id: created._id }) }
+    );
+    expect(editRes.status).toBe(200);
+    const edited = (await editRes.json()).product;
+
+    // 8 + 3 + 5 = 16 total pcs; complete sets now limited by L=3
+    expect(edited.totalStockPieces).toBe(16);
+    expect(edited.availableCompleteSets).toBe(3);
+
+    // Verify atomic ADJUSTMENT_IN (+3) and ADJUSTMENT_OUT (-2) movements were logged
+    const adjMovements = await StockMovement.find({
+      productStyleId: new Types.ObjectId(created._id),
+      referenceType: "STOCK_ADJUSTMENT",
+    }).lean();
+    expect(adjMovements).toHaveLength(2);
+    const mvIn = adjMovements.find((m) => m.skuLabel === "OSP01-BLK-M");
+    const mvOut = adjMovements.find((m) => m.skuLabel === "OSP01-BLK-L");
+    expect(mvIn?.movementType).toBe("ADJUSTMENT_IN");
+    expect(mvIn?.quantityDelta).toBe(3);
+    expect(mvIn?.balanceAfter).toBe(8);
+    expect(mvIn?.referenceNumber).toMatch(/^ADJ-\d{4}-\d{4,}$/);
+
+    expect(mvOut?.movementType).toBe("ADJUSTMENT_OUT");
+    expect(mvOut?.quantityDelta).toBe(-2);
+    expect(mvOut?.balanceAfter).toBe(3);
+    expect(mvOut?.referenceNumber).toMatch(/^ADJ-\d{4}-\d{4,}$/);
+  });
 });

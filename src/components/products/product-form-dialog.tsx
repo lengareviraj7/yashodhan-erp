@@ -1,12 +1,11 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
   ImagePlus,
   Layers,
-  Lock,
   Minus,
   Plus,
   Shirt,
@@ -59,6 +58,7 @@ export interface VariantFormRow {
   sku: string;
   skuCustom: boolean;
   openingStock: number;
+  currentStock: number;
   existingStock: number;
   isExistingVariant: boolean;
   unitCost: number;
@@ -132,6 +132,7 @@ function buildInitialVariantRows(
       sku: suggestShortVariantSku(styleCode || "STYLE", color, size),
       skuCustom: false,
       openingStock: 0,
+      currentStock: 0,
       existingStock: 0,
       isExistingVariant: false,
       unitCost: template?.unitCost ?? 0,
@@ -253,6 +254,7 @@ function buildFormStateFromProduct(
       sku: v.sku,
       skuCustom: true,
       openingStock: 0,
+      currentStock: v.currentStock,
       existingStock: v.currentStock,
       isExistingVariant: true,
       unitCost: paiseToRupees(v.costPricePaise ?? 0),
@@ -441,6 +443,7 @@ export function ProductFormDialog({
   const [addSizeChoice, setAddSizeChoice] = useState("");
   const [customSizeInput, setCustomSizeInput] = useState("");
   const [saving, setSaving] = useState(false);
+  const sizeSetSectionRef = useRef<HTMLDivElement>(null);
 
   const isEditing = Boolean(editingProduct);
 
@@ -613,6 +616,7 @@ export function ProductFormDialog({
       sku: suggestShortVariantSku(form.styleCode || "STYLE", activeColor, size),
       skuCustom: false,
       openingStock: 0,
+      currentStock: 0,
       existingStock: 0,
       isExistingVariant: false,
       unitCost: lastRow?.unitCost ?? 0,
@@ -645,7 +649,10 @@ export function ProductFormDialog({
     if (target.isExistingVariant && target.existingStock > 0) {
       toast({
         title: `Cannot remove ${target.sku}`,
-        description: `${target.existingStock} pieces are currently in inventory.`,
+        description:
+          target.currentStock === 0
+            ? "Save the 0 stock adjustment first, then remove this size."
+            : `${target.existingStock} pieces are currently in inventory.`,
         variant: "error",
       });
       return;
@@ -711,6 +718,7 @@ export function ProductFormDialog({
             : suggestShortVariantSku(form.styleCode || "STYLE", col, src.size),
           skuCustom: prev?.skuCustom ?? false,
           openingStock: prev?.openingStock ?? 0,
+          currentStock: prev?.currentStock ?? 0,
           existingStock: 0,
           isExistingVariant: false,
           unitCost: src.unitCost,
@@ -933,6 +941,50 @@ export function ProductFormDialog({
     }));
   }
 
+  function openInlineSizeSetBuilder() {
+    setForm((prev) => {
+      if (prev.createSetEnabled && prev.sizeSetDrafts.length > 0) {
+        return prev;
+      }
+      if (prev.sizeSetDrafts.length === 0) {
+        const defaultQty: Record<string, number> = {};
+        for (const v of prev.variants) {
+          if (v.isActive && defaultQty[v.size] === undefined) {
+            defaultQty[v.size] = 1;
+          }
+        }
+        return {
+          ...prev,
+          createSetEnabled: true,
+          sizeSetDrafts: [
+            makeSizeSetDraft({
+              name:
+                !editingProduct || editingProduct.sizeSets.length === 0
+                  ? "Standard Set"
+                  : "Assortment Set",
+              colors: prev.colors,
+              qtyBySize: defaultQty,
+              isDefault:
+                !editingProduct || editingProduct.sizeSets.length === 0,
+            }),
+          ],
+        };
+      }
+      return { ...prev, createSetEnabled: true };
+    });
+
+    window.requestAnimationFrame(() => {
+      sizeSetSectionRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+      const firstInput = sizeSetSectionRef.current?.querySelector<HTMLInputElement>(
+        'input[id^="pf-set-name-"]'
+      );
+      firstInput?.focus();
+    });
+  }
+
   function removeSizeSetDraft(uid: string) {
     setForm((prev) => {
       const remaining = prev.sizeSetDrafts.filter((d) => d.uid !== uid);
@@ -1014,8 +1066,20 @@ export function ProductFormDialog({
           size: v.size,
           sku: v.sku.trim().toUpperCase(),
           ...(!v.isExistingVariant
-            ? { openingStock: Math.max(0, Math.trunc(Number(v.openingStock) || 0)) }
-            : {}),
+            ? {
+                openingStock: Math.max(
+                  0,
+                  Math.trunc(Number(v.openingStock) || 0)
+                ),
+              }
+            : v.currentStock !== v.existingStock
+              ? {
+                  adjustedStock: Math.max(
+                    0,
+                    Math.trunc(Number(v.currentStock) || 0)
+                  ),
+                }
+              : {}),
           unitCost: Number(v.unitCost) || 0,
           wholesalePrice: Number(v.wholesalePrice) || 0,
           mrp: Number(v.mrp) || Number(v.wholesalePrice) || 0,
@@ -1814,8 +1878,11 @@ export function ProductFormDialog({
                         Size {row.size}
                       </Badge>
                       {row.isExistingVariant && (
-                        <Badge variant="secondary" className="gap-1 text-[11px]">
-                          <Lock className="h-3 w-3" /> Stock: {row.existingStock}
+                        <Badge variant="secondary" className="text-[11px]">
+                          Stock: {row.currentStock}
+                          {row.currentStock !== row.existingStock
+                            ? ` (${row.currentStock > row.existingStock ? "+" : ""}${row.currentStock - row.existingStock})`
+                            : ""}
                         </Badge>
                       )}
                     </div>
@@ -1851,29 +1918,28 @@ export function ProductFormDialog({
                     <div className="space-y-1">
                       <Label className="text-xs">
                         {row.isExistingVariant
-                          ? "Current Stock (Locked)"
+                          ? "Current Stock"
                           : "Opening Stock"}
                       </Label>
-                      {row.isExistingVariant ? (
-                        <div className="flex min-h-11 items-center gap-1.5 rounded-lg border border-[#E4ECF2] bg-[#F7FAFC] px-3 text-sm font-semibold tabular-nums text-[#718096]">
-                          <Lock className="h-3.5 w-3.5" />
-                          {row.existingStock}
-                        </div>
-                      ) : (
-                        <Input
-                          type="number"
-                          min={0}
-                          value={row.openingStock}
-                          onChange={(e) =>
-                            updateVariantField(
-                              row.color,
-                              row.size,
-                              "openingStock",
-                              Math.max(0, parseInt(e.target.value || "0", 10) || 0)
-                            )
-                          }
-                        />
-                      )}
+                      <Input
+                        type="number"
+                        min={0}
+                        value={
+                          row.isExistingVariant
+                            ? row.currentStock
+                            : row.openingStock
+                        }
+                        onChange={(e) =>
+                          updateVariantField(
+                            row.color,
+                            row.size,
+                            row.isExistingVariant
+                              ? "currentStock"
+                              : "openingStock",
+                            Math.max(0, parseInt(e.target.value || "0", 10) || 0)
+                          )
+                        }
+                      />
                     </div>
                     <div className="space-y-1">
                       <Label className="text-xs">Minimum Stock</Label>
@@ -1969,30 +2035,46 @@ export function ProductFormDialog({
                         />
                       </td>
                       <td className="px-3 py-2">
-                        {row.isExistingVariant ? (
-                          <div
-                            title="Existing stock cannot be edited on the product form. Use Inventory Adjustments or Production Receipts."
-                            className="inline-flex h-9 w-24 items-center gap-1 rounded-lg border border-[#E4ECF2] bg-[#F7FAFC] px-2.5 text-xs font-semibold tabular-nums text-[#718096]"
-                          >
-                            <Lock className="h-3 w-3 shrink-0" />
-                            {row.existingStock}
-                          </div>
-                        ) : (
+                        <div className="flex items-center gap-1.5">
                           <Input
                             type="number"
                             min={0}
+                            aria-label={
+                              row.isExistingVariant
+                                ? `Stock for ${row.sku}`
+                                : `Opening stock for ${row.sku}`
+                            }
                             className="h-9 w-24 text-xs tabular-nums"
-                            value={row.openingStock}
+                            value={
+                              row.isExistingVariant
+                                ? row.currentStock
+                                : row.openingStock
+                            }
                             onChange={(e) =>
                               updateVariantField(
                                 row.color,
                                 row.size,
-                                "openingStock",
+                                row.isExistingVariant
+                                  ? "currentStock"
+                                  : "openingStock",
                                 Math.max(0, parseInt(e.target.value || "0", 10) || 0)
                               )
                             }
                           />
-                        )}
+                          {row.isExistingVariant &&
+                            row.currentStock !== row.existingStock && (
+                              <span
+                                className={`text-[11px] font-semibold tabular-nums ${
+                                  row.currentStock > row.existingStock
+                                    ? "text-[#229B70]"
+                                    : "text-[#D9534F]"
+                                }`}
+                              >
+                                {row.currentStock > row.existingStock ? "+" : ""}
+                                {row.currentStock - row.existingStock}
+                              </span>
+                            )}
+                        </div>
                       </td>
                       <td className="px-3 py-2">
                         <Input
@@ -2117,7 +2199,10 @@ export function ProductFormDialog({
           </div>
 
           {/* 4. One-Time Size Set Builder right inside Product Modal */}
-          <div className="space-y-3 rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] p-3.5">
+          <div
+            ref={sizeSetSectionRef}
+            className="space-y-3 rounded-xl border border-[#E4ECF2] bg-[#F7FAFC] p-3.5"
+          >
             {isEditing && editingProduct && editingProduct.sizeSets.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5 border-b border-[#E4ECF2] pb-2.5 text-xs">
                 <span className="font-semibold text-[#243447]">
@@ -2520,7 +2605,7 @@ export function ProductFormDialog({
             )}
           </div>
 
-          <DialogFooter>
+          <DialogFooter className="gap-2 sm:justify-between">
             <Button
               type="button"
               variant="outline"
@@ -2529,13 +2614,40 @@ export function ProductFormDialog({
             >
               Cancel
             </Button>
-            <Button type="submit" disabled={saving}>
-              {saving
-                ? "Saving..."
-                : isEditing
-                  ? "Save Product Changes"
-                  : "Create Product & Variants"}
-            </Button>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {!form.createSetEnabled ? (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={openInlineSizeSetBuilder}
+                  disabled={saving}
+                >
+                  <Layers className="h-4 w-4" />
+                  Create Size Set
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={addAnotherSizeSetDraft}
+                  disabled={saving}
+                >
+                  <Plus className="h-4 w-4" />
+                  Add Another Set
+                </Button>
+              )}
+              <Button type="submit" disabled={saving}>
+                {saving
+                  ? "Saving..."
+                  : isEditing
+                    ? form.createSetEnabled
+                      ? "Save Product & Size Sets"
+                      : "Save Product Changes"
+                    : form.createSetEnabled
+                      ? "Create Product & Size Set"
+                      : "Create Product & Variants"}
+              </Button>
+            </div>
           </DialogFooter>
         </form>
       </DialogContent>

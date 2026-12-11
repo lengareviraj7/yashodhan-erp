@@ -1,7 +1,7 @@
 import { Types, type ClientSession } from "mongoose";
 import { ApiError } from "@/lib/api-utils";
 import { dbConnect } from "@/lib/db";
-import { rupeesToPaise } from "@/lib/format";
+import { formatPaiseINR, rupeesToPaise } from "@/lib/format";
 import {
   ProductStyle,
   type ProductStyleStatus,
@@ -12,6 +12,8 @@ import { ProductVariant } from "@/models/ProductVariant";
 import { ShopSettings } from "@/models/ShopSettings";
 import { SizeSet, type SizeSetDiscountType } from "@/models/SizeSet";
 import { StockMovement } from "@/models/StockMovement";
+import { getNextSequence } from "@/models/InvoiceCounter";
+import { recordAuditLog } from "@/models/AuditLog";
 import { User } from "@/models/User";
 import {
   buildVariantSku,
@@ -390,6 +392,7 @@ interface NormalizedVariantRow {
   size: string;
   sku: string;
   openingStock?: number;
+  adjustedStock?: number;
   currentStockSubmitted?: number;
   costPricePaise: number;
   wholesaleRatePaise: number;
@@ -402,18 +405,25 @@ export async function upsertNormalizedProduct(params: {
   styleId?: string;
   input: UpsertNormalizedProductInput;
   actorId: Types.ObjectId;
+  actorUsername?: string;
   actorName?: string;
+  actorRole?: string;
   session: ClientSession;
 }): Promise<HydratedProductDTO> {
   const { styleId, input, actorId, session } = params;
 
   let resolvedActorName = params.actorName?.trim();
-  if (!resolvedActorName) {
+  let resolvedActorUsername = params.actorUsername?.trim();
+  let resolvedActorRole = params.actorRole?.trim();
+  if (!resolvedActorName || !resolvedActorUsername || !resolvedActorRole) {
     const actorDoc = await User.findById(actorId)
-      .select("name")
+      .select("username name role")
       .session(session)
       .lean();
-    resolvedActorName = actorDoc?.name || "ERP Operator";
+    resolvedActorName = resolvedActorName || actorDoc?.name || "ERP Operator";
+    resolvedActorUsername =
+      resolvedActorUsername || actorDoc?.username || "erp_operator";
+    resolvedActorRole = resolvedActorRole || actorDoc?.role || "ADMIN";
   }
 
   const colorList: string[] = [];
@@ -526,6 +536,7 @@ export async function upsertNormalizedProduct(params: {
         size,
         sku,
         openingStock: v.openingStock,
+        adjustedStock: v.adjustedStock,
         costPricePaise,
         wholesaleRatePaise,
         mrpPaise,
@@ -682,6 +693,7 @@ export async function upsertNormalizedProduct(params: {
           `Cannot modify stock for existing SKU ${existing.sku} by editing the product record. Use Inventory Adjustments or Production Receipts.`
         );
       }
+      const prevStock = existing.currentStock;
       existing.color = dv.color;
       existing.size = dv.size;
       existing.sku = dv.sku;
@@ -691,9 +703,79 @@ export async function upsertNormalizedProduct(params: {
       existing.minStockLevel = dv.minStockLevel;
       existing.isActive = dv.isActive;
       existing.updatedBy = actorId;
+
+      const requestedStock =
+        dv.adjustedStock !== undefined
+          ? Math.max(0, Math.trunc(dv.adjustedStock))
+          : prevStock;
+      const stockDelta = requestedStock - prevStock;
+      if (stockDelta !== 0) {
+        existing.currentStock = requestedStock;
+      }
+
       await existing.save({ session });
       retainedVariantIds.add(existing._id.toString());
       activeVariantMap.set(key, existing._id);
+
+      if (stockDelta !== 0) {
+        const refNo = await getNextSequence("STOCK_ADJUSTMENT", "ADJ", session, 4);
+        await StockMovement.create(
+          [
+            {
+              itemType: "FINISHED_GOOD",
+              stockBucket: "SELLABLE",
+              productStyleId: styleDoc._id,
+              productVariantId: existing._id,
+              color: existing.color,
+              size: existing.size,
+              skuLabel: existing.sku,
+              movementType: stockDelta > 0 ? "ADJUSTMENT_IN" : "ADJUSTMENT_OUT",
+              quantityDelta: stockDelta,
+              balanceAfter: existing.currentStock,
+              unit: "PIECE",
+              unitCostPaise: existing.costPricePaise || 0,
+              totalValuePaise: stockDelta * (existing.costPricePaise || 0),
+              referenceType: "STOCK_ADJUSTMENT",
+              referenceNumber: refNo,
+              notes: `Stock updated directly from Product Editor (${prevStock} → ${existing.currentStock} pcs)`,
+              createdBy: actorId,
+              createdByName: resolvedActorName,
+            },
+          ],
+          { session }
+        );
+
+        await recordAuditLog(
+          {
+            actor: {
+              id: actorId.toString(),
+              username: resolvedActorUsername,
+              name: resolvedActorName,
+              role: resolvedActorRole,
+            },
+            action: "FINISHED_GOOD_STOCK_ADJUSTED",
+            entityType: "PRODUCT_VARIANT",
+            entityId: existing._id.toString(),
+            entityLabel: existing.sku,
+            summary: `Updated ${existing.sku} (${existing.color} • ${existing.size}) stock in Product Editor from ${prevStock} to ${existing.currentStock} pcs`,
+            beforeSnapshot: {
+              currentStock: prevStock,
+              valuationAtCost: formatPaiseINR(
+                prevStock * (existing.costPricePaise || 0)
+              ),
+            },
+            afterSnapshot: {
+              currentStock: existing.currentStock,
+            },
+            metadata: {
+              productStyleId: styleDoc._id.toString(),
+              source: "PRODUCT_EDITOR",
+              quantityDelta: stockDelta,
+            },
+          },
+          session
+        );
+      }
     } else if (existing && existing.isDeleted) {
       // Previously soft-deleted variant had 0 stock; treat reactivation cleanly
       const openingQty = Math.max(0, Math.trunc(dv.openingStock ?? 0));
