@@ -277,7 +277,7 @@ export function InvoicePrintView({
       rows.push({
         key: `classic-set-${line.sizeSetId}-${idx}`,
         description: `${line.productName} (${line.styleCode}) - ${line.color} | ${line.setName}${sizesSummary ? ` [${sizesSummary}]` : ""}${gstSuffix}`,
-        qty: `${line.setCount} Set (${line.totalPieces} Pcs)`,
+        qty: `${line.setCount} ${line.setCount === 1 ? "Set" : "Sets"} (${line.totalPieces} Pcs)`,
         rate: formatPlainINR(line.setRatePaise),
         discPct,
         amount: formatPlainINR(lineNetPaise),

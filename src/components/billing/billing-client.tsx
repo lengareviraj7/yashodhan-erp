@@ -400,6 +400,18 @@ export function BillingClient({
     return map;
   }, [setCart, looseCart]);
 
+  const variantStockById = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const p of bootstrap.catalogProducts) {
+      for (const c of p.colors) {
+        for (const v of c.variants) {
+          map[v._id] = v.currentStock;
+        }
+      }
+    }
+    return map;
+  }, [bootstrap.catalogProducts]);
+
   // Authoritative formula mirror for instant POS preview (server still recalculates on POST)
   const billCalculation = useMemo(() => {
     if (setCart.length === 0 && looseCart.length === 0) {
@@ -558,6 +570,16 @@ export function BillingClient({
         (c) => c.toLowerCase() !== colorName.toLowerCase()
       );
       setSelectedSetColors(next);
+      setSetCountsByColor((prev) => {
+        if (next.length <= 1) return {};
+        const copy = { ...prev };
+        for (const k of Object.keys(copy)) {
+          if (k.toLowerCase() === colorName.toLowerCase()) {
+            delete copy[k];
+          }
+        }
+        return copy;
+      });
       if (selectedColor.toLowerCase() === colorName.toLowerCase()) {
         const nextPrimary = activeProduct?.colors.find(
           (c) => c.color.toLowerCase() === next[0]?.toLowerCase()
@@ -653,7 +675,10 @@ export function BillingClient({
         remainingSets = Number.isFinite(minSets) ? minSets : 0;
       }
 
-      const rawCount = setCountsByColor[colorOpt.color] ?? setCountInput;
+      const rawCount =
+        activeSetColorOptions.length > 1
+          ? (setCountsByColor[colorOpt.color] ?? setCountInput)
+          : setCountInput;
       const requestedSets = Math.max(0, Math.trunc(Number(rawCount || 0)));
       const lineGrossPaise = matchedSet
         ? matchedSet.finalSetPricePaise * requestedSets
@@ -1021,6 +1046,49 @@ export function BillingClient({
 
   function handleRemoveSetLine(uid: string) {
     const next = setCart.filter((l) => l.uid !== uid);
+    setSetCart(next);
+    syncPaymentAmountIfNeeded(next, looseCart);
+  }
+
+  function handleUpdateSetLineCount(uid: string, nextSetCount: number) {
+    const target = setCart.find((l) => l.uid === uid);
+    if (!target) return;
+    const cleanNext = Math.trunc(nextSetCount);
+    if (cleanNext < 1) return;
+
+    if (cleanNext > target.setCount && target.variantBreakdown.length > 0) {
+      let maxAllowed = Number.POSITIVE_INFINITY;
+      for (const vb of target.variantBreakdown) {
+        const liveStock = variantStockById[vb.productVariantId] ?? 0;
+        const otherQueued =
+          (queuedQtyByVariantId[vb.productVariantId] ?? 0) -
+          vb.qtyPerSet * target.setCount;
+        const availForThisLine = Math.max(0, liveStock - otherQueued);
+        const possible = Math.floor(
+          availForThisLine / Math.max(1, vb.qtyPerSet)
+        );
+        if (possible < maxAllowed) maxAllowed = possible;
+      }
+      if (Number.isFinite(maxAllowed) && cleanNext > maxAllowed) {
+        toast({
+          title: `Insufficient stock for ${target.color}`,
+          description: `Maximum ${maxAllowed} complete set(s) available for ${target.color} (${target.setName}).`,
+          variant: "error",
+        });
+        return;
+      }
+    }
+
+    const next = setCart.map((l) => {
+      if (l.uid !== uid) return l;
+      const newGrossPaise = l.setRatePaise * cleanNext;
+      const clampedDiscountValue =
+        l.discountType === "FIXED" &&
+        rupeesToPaise(l.discountValue) > newGrossPaise
+          ? paiseToRupees(newGrossPaise)
+          : l.discountValue;
+      return { ...l, setCount: cleanNext, discountValue: clampedDiscountValue };
+    });
     setSetCart(next);
     syncPaymentAmountIfNeeded(next, looseCart);
   }
@@ -1957,9 +2025,7 @@ export function BillingClient({
                                             Math.max(1, parsedSetCount - 1)
                                           );
                                           setSetCountInput(nextVal);
-                                          if (selectedSetRows.length > 1) {
-                                            setSetCountsByColor({});
-                                          }
+                                          setSetCountsByColor({});
                                         }}
                                       >
                                         <Minus className="h-3.5 w-3.5" />
@@ -1971,9 +2037,7 @@ export function BillingClient({
                                         value={setCountInput}
                                         onChange={(e) => {
                                           setSetCountInput(e.target.value);
-                                          if (selectedSetRows.length > 1) {
-                                            setSetCountsByColor({});
-                                          }
+                                          setSetCountsByColor({});
                                         }}
                                         className="text-center font-semibold tabular-nums"
                                       />
@@ -1987,9 +2051,7 @@ export function BillingClient({
                                             parsedSetCount + 1
                                           );
                                           setSetCountInput(nextVal);
-                                          if (selectedSetRows.length > 1) {
-                                            setSetCountsByColor({});
-                                          }
+                                          setSetCountsByColor({});
                                         }}
                                       >
                                         <Plus className="h-3.5 w-3.5" />
@@ -2282,8 +2344,13 @@ export function BillingClient({
                                     >
                                       <Plus className="h-4 w-4" />
                                       {selectedSetRows.length > 1
-                                        ? `Add ${selectedSetRows.length} Colour Sets`
-                                        : "Add Set"}
+                                        ? multiSetSummary.totalSets >
+                                          selectedSetRows.length
+                                          ? `Add ${multiSetSummary.totalSets} Sets (${selectedSetRows.length} Colours)`
+                                          : `Add ${selectedSetRows.length} Colour Sets`
+                                        : parsedSetCount > 1
+                                          ? `Add ${parsedSetCount} Sets`
+                                          : "Add Set"}
                                     </Button>
                                   </div>
                                 </div>
@@ -2518,8 +2585,46 @@ export function BillingClient({
                                 </p>
                                 <p className="text-[#718096]">
                                   {line.color} • Set: {line.setName} (
-                                  {line.setCount} sets / {line.totalPieces} pcs)
+                                  {line.setCount} {line.setCount === 1 ? "set" : "sets"} / {line.totalPieces} pcs)
                                 </p>
+                                {draftUid && (
+                                  <div className="mt-1.5 inline-flex items-center gap-1.5">
+                                    <Button
+                                      type="button"
+                                      size="icon"
+                                      variant="outline"
+                                      aria-label={`Decrease bill sets for ${line.color}`}
+                                      disabled={line.setCount <= 1}
+                                      onClick={() =>
+                                        handleUpdateSetLineCount(
+                                          draftUid,
+                                          line.setCount - 1
+                                        )
+                                      }
+                                      className="h-7 w-7"
+                                    >
+                                      <Minus className="h-3 w-3" />
+                                    </Button>
+                                    <span className="min-w-[2.25rem] text-center font-semibold tabular-nums text-[#243447]">
+                                      {line.setCount} {line.setCount === 1 ? "set" : "sets"}
+                                    </span>
+                                    <Button
+                                      type="button"
+                                      size="icon"
+                                      variant="outline"
+                                      aria-label={`Increase bill sets for ${line.color}`}
+                                      onClick={() =>
+                                        handleUpdateSetLineCount(
+                                          draftUid,
+                                          line.setCount + 1
+                                        )
+                                      }
+                                      className="h-7 w-7"
+                                    >
+                                      <Plus className="h-3 w-3" />
+                                    </Button>
+                                  </div>
+                                )}
                               </div>
                               <Button
                                 type="button"
@@ -2695,7 +2800,42 @@ export function BillingClient({
                                   </p>
                                 </td>
                                 <td className="whitespace-nowrap px-2.5 py-2 text-right tabular-nums">
-                                  {line.setCount}
+                                  {draftUid ? (
+                                    <div className="inline-flex items-center justify-end gap-1">
+                                      <button
+                                        type="button"
+                                        aria-label={`Decrease bill sets for ${line.color}`}
+                                        disabled={line.setCount <= 1}
+                                        onClick={() =>
+                                          handleUpdateSetLineCount(
+                                            draftUid,
+                                            line.setCount - 1
+                                          )
+                                        }
+                                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#E4ECF2] bg-white text-[#243447] hover:bg-[#F7FAFC] disabled:opacity-40"
+                                      >
+                                        <Minus className="h-3 w-3" />
+                                      </button>
+                                      <span className="min-w-[1.5rem] text-center font-semibold tabular-nums text-[#243447]">
+                                        {line.setCount}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        aria-label={`Increase bill sets for ${line.color}`}
+                                        onClick={() =>
+                                          handleUpdateSetLineCount(
+                                            draftUid,
+                                            line.setCount + 1
+                                          )
+                                        }
+                                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-[#E4ECF2] bg-white text-[#243447] hover:bg-[#F7FAFC]"
+                                      >
+                                        <Plus className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    line.setCount
+                                  )}
                                 </td>
                                 <td className="whitespace-nowrap px-2.5 py-2 text-right font-semibold tabular-nums">
                                   {line.totalPieces}

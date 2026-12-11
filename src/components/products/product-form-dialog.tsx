@@ -32,6 +32,7 @@ import { formatPaiseINR, paiseToRupees, rupeesToPaise } from "@/lib/format";
 import {
   calculateSizeSetPricingPaise,
   compareShirtSizes,
+  suggestShortColorCode,
   suggestShortVariantSku,
 } from "@/lib/domain/product-pricing";
 import {
@@ -1133,20 +1134,29 @@ export function ProductFormDialog({
             resolvedDrafts.length > 1
               ? `${baseToken.slice(0, 4)}${dIdx + 1}`
               : baseToken;
-          return details.effectiveColors.map((color) => ({
-            name: cleanName,
-            code: suggestShortVariantSku(cleanStyle, color, setToken).slice(
-              0,
-              40
-            ),
-            color,
-            items: details.items,
-            discountType: draft.discountType,
-            discountValue:
-              draft.discountType === "NONE" ? 0 : details.validDisc,
-            isDefault: draft.isDefault,
-            isActive: true,
-          }));
+          return details.effectiveColors.map((color) => {
+            const colorAbbr = suggestShortColorCode(color);
+            const maxStyleLen = Math.max(
+              1,
+              38 - colorAbbr.length - setToken.length
+            );
+            const cleanPrefix =
+              cleanStyle
+                .replace(/[^A-Z0-9-]+/g, "-")
+                .replace(/^-+|-+$/g, "")
+                .slice(0, maxStyleLen) || "STYLE";
+            return {
+              name: cleanName,
+              code: `${cleanPrefix}-${colorAbbr}-${setToken}`.slice(0, 40),
+              color,
+              items: details.items,
+              discountType: draft.discountType,
+              discountValue:
+                draft.discountType === "NONE" ? 0 : details.validDisc,
+              isDefault: draft.isDefault,
+              isActive: true,
+            };
+          });
         });
       }
 
