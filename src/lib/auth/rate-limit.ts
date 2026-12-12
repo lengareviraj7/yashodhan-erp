@@ -8,6 +8,8 @@ export const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 export const LOGIN_LOCKOUT_MS = 15 * 60 * 1000;
 export const MAX_BOOTSTRAP_ATTEMPTS_PER_IP = 10;
 export const BOOTSTRAP_WINDOW_MS = 15 * 60 * 1000;
+export const MAX_PUBLIC_INVOICE_REQUESTS_PER_IP = 60;
+export const PUBLIC_INVOICE_WINDOW_MS = 5 * 60 * 1000;
 
 interface RateLimitDoc {
   key: string;
@@ -316,6 +318,30 @@ export async function checkAndConsumeBootstrapRateLimit(
   );
 
   if (doc.count > MAX_BOOTSTRAP_ATTEMPTS_PER_IP) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(
+        1,
+        Math.ceil((doc.resetAt.getTime() - now.getTime()) / 1000)
+      ),
+    };
+  }
+
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+
+export async function checkAndConsumePublicInvoiceRateLimit(
+  ip: string,
+  now: Date = new Date()
+): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
+  const cleanIp = sanitizeIp(ip);
+  const doc = await incrementCounter(
+    `public_invoice:ip:${cleanIp}`,
+    PUBLIC_INVOICE_WINDOW_MS,
+    now
+  );
+
+  if (doc.count > MAX_PUBLIC_INVOICE_REQUESTS_PER_IP) {
     return {
       allowed: false,
       retryAfterSeconds: Math.max(

@@ -72,6 +72,12 @@ import {
   type SizeCatalogItem,
   type TaxCategoryConfig,
 } from "@/lib/domain/settings-defaults";
+import {
+  DEFAULT_WHATSAPP_INVOICE_TEMPLATE,
+  DEFAULT_WHATSAPP_REMINDER_TEMPLATE,
+  WHATSAPP_TEMPLATE_PLACEHOLDERS,
+} from "@/lib/whatsapp/messages";
+import { DEFAULT_PUBLIC_LINK_EXPIRY_DAYS } from "@/lib/whatsapp/tokens";
 import { strongPasswordSchema } from "@/lib/validation/auth";
 import type { UserRole } from "@/types/next-auth";
 
@@ -127,6 +133,11 @@ export interface SettingsDTO {
   defaultPaymentMethod: ShopDefaultPaymentMethod;
   termsAndConditions: string;
   returnPolicy: string;
+  whatsappSettings?: {
+    invoiceTemplate: string;
+    reminderTemplate: string;
+    publicLinkExpiryDays: number;
+  };
 }
 
 export interface UserDTO {
@@ -351,6 +362,26 @@ export function SettingsClient({
         ),
         defaultCreditDays: Number(nextSettings.defaultCreditDays ?? 15),
         defaultGstRate: Number(nextSettings.defaultGstRate),
+        whatsappSettings: {
+          invoiceTemplate:
+            nextSettings.whatsappSettings?.invoiceTemplate?.trim() ||
+            DEFAULT_WHATSAPP_INVOICE_TEMPLATE,
+          reminderTemplate:
+            nextSettings.whatsappSettings?.reminderTemplate?.trim() ||
+            DEFAULT_WHATSAPP_REMINDER_TEMPLATE,
+          publicLinkExpiryDays: Math.min(
+            365,
+            Math.max(
+              1,
+              Math.round(
+                Number(
+                  nextSettings.whatsappSettings?.publicLinkExpiryDays ??
+                    DEFAULT_PUBLIC_LINK_EXPIRY_DAYS
+                )
+              )
+            )
+          ),
+        },
       };
 
       const res = await fetch("/api/settings", {
@@ -2578,6 +2609,115 @@ export function SettingsClient({
                         Hide Bank & UPI payment instructions
                       </option>
                     </NativeSelect>
+                  </div>
+                </div>
+
+                <div className="space-y-4 border-t border-[#E4ECF2] pt-4">
+                  <div className="flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                      <h4 className="text-sm font-semibold text-[#243447]">
+                        WhatsApp Message Templates &amp; Public Bill Link
+                      </h4>
+                      <p className="text-xs text-[#718096]">
+                        Pre-filled messages for &ldquo;Send on WhatsApp&rdquo; buttons. Supported placeholders:{" "}
+                        <span className="font-mono text-[11px] text-[#1B679D]">
+                          {WHATSAPP_TEMPLATE_PLACEHOLDERS.join(", ")}
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="wa-invoice-template">
+                        Invoice WhatsApp Template
+                      </Label>
+                      <Textarea
+                        id="wa-invoice-template"
+                        rows={5}
+                        disabled={!canEditCompany}
+                        value={
+                          settings.whatsappSettings?.invoiceTemplate ??
+                          DEFAULT_WHATSAPP_INVOICE_TEMPLATE
+                        }
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            whatsappSettings: {
+                              invoiceTemplate: e.target.value,
+                              reminderTemplate:
+                                settings.whatsappSettings?.reminderTemplate ??
+                                DEFAULT_WHATSAPP_REMINDER_TEMPLATE,
+                              publicLinkExpiryDays:
+                                settings.whatsappSettings?.publicLinkExpiryDays ??
+                                DEFAULT_PUBLIC_LINK_EXPIRY_DAYS,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="wa-reminder-template">
+                        Payment Reminder WhatsApp Template
+                      </Label>
+                      <Textarea
+                        id="wa-reminder-template"
+                        rows={5}
+                        disabled={!canEditCompany}
+                        value={
+                          settings.whatsappSettings?.reminderTemplate ??
+                          DEFAULT_WHATSAPP_REMINDER_TEMPLATE
+                        }
+                        onChange={(e) =>
+                          setSettings({
+                            ...settings,
+                            whatsappSettings: {
+                              invoiceTemplate:
+                                settings.whatsappSettings?.invoiceTemplate ??
+                                DEFAULT_WHATSAPP_INVOICE_TEMPLATE,
+                              reminderTemplate: e.target.value,
+                              publicLinkExpiryDays:
+                                settings.whatsappSettings?.publicLinkExpiryDays ??
+                                DEFAULT_PUBLIC_LINK_EXPIRY_DAYS,
+                            },
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  <div className="max-w-xs space-y-1.5">
+                    <Label htmlFor="wa-link-expiry-days">
+                      Public Bill Link Expiry (Days)
+                    </Label>
+                    <Input
+                      id="wa-link-expiry-days"
+                      type="number"
+                      min={1}
+                      max={365}
+                      disabled={!canEditCompany}
+                      value={
+                        settings.whatsappSettings?.publicLinkExpiryDays ??
+                        DEFAULT_PUBLIC_LINK_EXPIRY_DAYS
+                      }
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          whatsappSettings: {
+                            invoiceTemplate:
+                              settings.whatsappSettings?.invoiceTemplate ??
+                              DEFAULT_WHATSAPP_INVOICE_TEMPLATE,
+                            reminderTemplate:
+                              settings.whatsappSettings?.reminderTemplate ??
+                              DEFAULT_WHATSAPP_REMINDER_TEMPLATE,
+                            publicLinkExpiryDays: Math.min(
+                              365,
+                              Math.max(1, Number(e.target.value || 90))
+                            ),
+                          },
+                        })
+                      }
+                    />
                   </div>
                 </div>
 

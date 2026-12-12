@@ -149,6 +149,10 @@ export interface ISalesInvoice {
   cancelledAt?: Date;
   cancelledBy?: Types.ObjectId;
   cancelReason?: string;
+  publicToken?: string;
+  publicTokenExpiresAt?: Date;
+  publicTokenRevokedAt?: Date;
+  publicTokenCreatedAt?: Date;
   createdBy: Types.ObjectId;
   createdByName: string;
   createdAt: Date;
@@ -495,6 +499,10 @@ const SalesInvoiceSchema = new Schema<ISalesInvoice>(
     cancelledAt: { type: Date },
     cancelledBy: { type: Schema.Types.ObjectId, ref: "User" },
     cancelReason: { type: String, trim: true },
+    publicToken: { type: String, trim: true },
+    publicTokenExpiresAt: { type: Date },
+    publicTokenRevokedAt: { type: Date },
+    publicTokenCreatedAt: { type: Date },
     createdBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
     createdByName: { type: String, required: true, trim: true },
   },
@@ -515,6 +523,7 @@ SalesInvoiceSchema.index({ customerId: 1, invoiceDate: -1 });
 SalesInvoiceSchema.index({ paymentStatus: 1, dueDate: 1 });
 SalesInvoiceSchema.index({ status: 1, createdAt: -1 });
 SalesInvoiceSchema.index({ idempotencyKey: 1 }, { unique: true, sparse: true });
+SalesInvoiceSchema.index({ publicToken: 1 }, { unique: true, sparse: true });
 
 export const SalesInvoice =
   (mongoose.models.SalesInvoice as mongoose.Model<ISalesInvoice>) ||

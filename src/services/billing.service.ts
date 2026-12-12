@@ -158,6 +158,11 @@ export interface BillingShopHeaderDTO {
   defaultCreditDays: number;
   termsAndConditions: string;
   returnPolicy: string;
+  whatsappSettings?: {
+    invoiceTemplate: string;
+    reminderTemplate: string;
+    publicLinkExpiryDays: number;
+  };
 }
 
 export interface SalesInvoiceDTO {
@@ -262,6 +267,9 @@ export interface SalesInvoiceDTO {
   status: SalesInvoiceStatus;
   notes: string;
   receivedBy: string;
+  publicToken?: string;
+  publicTokenExpiresAt?: string | null;
+  publicTokenRevokedAt?: string | null;
   createdByName: string;
   createdAt: string;
 }
@@ -317,6 +325,9 @@ export function serializeBillingShopHeader(
     defaultCreditDays: settings.defaultCreditDays ?? 15,
     termsAndConditions: settings.termsAndConditions || "",
     returnPolicy: settings.returnPolicy || "",
+    ...(settings.whatsappSettings
+      ? { whatsappSettings: settings.whatsappSettings }
+      : {}),
   };
 }
 
@@ -486,6 +497,13 @@ export function serializeSalesInvoice(
     status: inv.status,
     notes: inv.notes || "",
     receivedBy: inv.receivedBy || "",
+    ...(inv.publicToken ? { publicToken: inv.publicToken } : {}),
+    ...(inv.publicTokenExpiresAt
+      ? { publicTokenExpiresAt: inv.publicTokenExpiresAt.toISOString() }
+      : {}),
+    ...(inv.publicTokenRevokedAt
+      ? { publicTokenRevokedAt: inv.publicTokenRevokedAt.toISOString() }
+      : {}),
     createdByName: inv.createdByName,
     createdAt: inv.createdAt.toISOString(),
   };

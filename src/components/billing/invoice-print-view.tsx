@@ -10,6 +10,7 @@ import {
   ExternalLink,
   FilePlus2,
   FileText,
+  Link2Off,
   Loader2,
   Printer,
   Receipt,
@@ -22,6 +23,8 @@ import { Badge } from "@/components/ui/badge";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { useToast } from "@/components/ui/toast";
 import { downloadInvoiceElementAsPdf } from "@/lib/invoice-pdf";
+import { isPublicTokenActive } from "@/lib/whatsapp/tokens";
+import { SendWhatsAppButton } from "@/components/whatsapp/send-whatsapp-button";
 import { ReturnProductDialog } from "@/components/billing/return-product-dialog";
 import { RestoreInvoiceDialog } from "@/components/billing/restore-invoice-dialog";
 import { mergePrintSetLines } from "@/lib/domain/product-pricing";
@@ -45,6 +48,7 @@ interface InvoicePrintViewProps {
   initialFormat?: PrintFormatOption;
   isConfirmation?: boolean;
   isDedicatedPrintPage?: boolean;
+  isPublicView?: boolean;
   autoPrint?: boolean;
   backHref?: string;
   backLabel?: string;
@@ -143,6 +147,7 @@ export function InvoicePrintView({
   initialFormat,
   isConfirmation = false,
   isDedicatedPrintPage = false,
+  isPublicView = false,
   autoPrint = false,
   backHref = "/billing",
   backLabel = "Back to Wholesale Billing",
@@ -157,6 +162,16 @@ export function InvoicePrintView({
   const [returnOpen, setReturnOpen] = useState(false);
   const [restoreOpen, setRestoreOpen] = useState(false);
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [revokingLink, setRevokingLink] = useState(false);
+  const [linkState, setLinkState] = useState<{
+    publicToken?: string;
+    publicTokenExpiresAt?: string | null;
+    publicTokenRevokedAt?: string | null;
+  }>({
+    publicToken: invoice.publicToken,
+    publicTokenExpiresAt: invoice.publicTokenExpiresAt,
+    publicTokenRevokedAt: invoice.publicTokenRevokedAt,
+  });
   const invoiceArticleRef = useRef<HTMLElement | null>(null);
   const settingsFmt = shopSettings.defaultPrintFormat;
   const fallbackFmt: PrintFormatOption =
@@ -240,6 +255,57 @@ export function InvoicePrintView({
       });
     } finally {
       setDownloadingPdf(false);
+    }
+  }
+
+  const hasActiveShareLink = isPublicTokenActive({
+    status: invoice.status,
+    publicToken: linkState.publicToken,
+    publicTokenExpiresAt: linkState.publicTokenExpiresAt,
+    publicTokenRevokedAt: linkState.publicTokenRevokedAt,
+  });
+
+  async function handleRevokeShareLink() {
+    if (revokingLink) return;
+    setRevokingLink(true);
+    try {
+      const res = await fetch(
+        `/api/billing/invoices/${invoice._id}/public-link`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "revoke" }),
+        }
+      );
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        toast({
+          variant: "error",
+          title: "Could not revoke public link",
+          description: data?.error || "Try again shortly.",
+        });
+        return;
+      }
+      setLinkState({
+        publicToken: undefined,
+        publicTokenExpiresAt: data?.publicTokenExpiresAt ?? null,
+        publicTokenRevokedAt:
+          data?.publicTokenRevokedAt ?? new Date().toISOString(),
+      });
+      toast({
+        variant: "success",
+        title: "Public bill link revoked",
+        description: "The previous /i/ link will no longer open.",
+      });
+      router.refresh();
+    } catch {
+      toast({
+        variant: "error",
+        title: "Network error",
+        description: "Failed to revoke public link.",
+      });
+    } finally {
+      setRevokingLink(false);
     }
   }
 
@@ -514,7 +580,7 @@ export function InvoicePrintView({
 
       {/* Screen Toolbar / Navigation / Format Switcher (Never Printed) */}
       <div className="no-print space-y-3">
-        {isConfirmation && !isDedicatedPrintPage ? (
+        {!isPublicView && (isConfirmation && !isDedicatedPrintPage ? (
           <div className="rounded-xl border border-[#BFE6D6] bg-[#ECF8F3] p-4 shadow-[0_1px_2px_rgba(36,52,71,0.04)]">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex items-start gap-3">
@@ -555,7 +621,7 @@ export function InvoicePrintView({
               </span>
             )}
           </div>
-        )}
+        ))}
 
         {/* Controls Bar: Format Switcher + Print / Save PDF / Actions */}
         <div className="flex flex-col gap-3 rounded-xl border border-[#E4ECF2] bg-white p-3 shadow-[0_1px_2px_rgba(36,52,71,0.04)] lg:flex-row lg:items-center lg:justify-between">
@@ -645,7 +711,54 @@ export function InvoicePrintView({
               {downloadingPdf ? "Saving PDF..." : "Save as PDF"}
             </Button>
 
-            {!isDedicatedPrintPage && (
+            {!isDedicatedPrintPage && !isPublicView && (
+              <SendWhatsAppButton
+                mode="invoice"
+                customerId={invoice.customerId}
+                customerName={invoice.customerName}
+                customerPhone={invoice.customerPhone}
+                shopSettings={shopSettings}
+                source="INVOICE_DETAIL"
+                className="min-h-10 border-[#BFE6D6] bg-[#ECF8F3] text-[#166E4F] hover:bg-[#DCF2E9]"
+                invoice={{
+                  _id: invoice._id,
+                  invoiceNumber: invoice.invoiceNumber,
+                  invoiceDate: invoice.invoiceDate,
+                  grandTotalPaise: invoice.grandTotalPaise,
+                  balanceDuePaise: invoice.balanceDuePaise,
+                  status: invoice.status,
+                  publicToken: linkState.publicToken,
+                  publicTokenExpiresAt: linkState.publicTokenExpiresAt,
+                  publicTokenRevokedAt: linkState.publicTokenRevokedAt,
+                }}
+                onLinkGenerated={(created) =>
+                  setLinkState({
+                    publicToken: created.publicToken,
+                    publicTokenExpiresAt: created.publicTokenExpiresAt,
+                    publicTokenRevokedAt: null,
+                  })
+                }
+              />
+            )}
+
+            {!isDedicatedPrintPage &&
+              !isPublicView &&
+              hasActiveShareLink &&
+              (canReturn || canRestore) && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={revokingLink}
+                  onClick={() => void handleRevokeShareLink()}
+                  className="min-h-10 border-[#F1B8B6] text-[#A93532] hover:bg-[#FDEEEE]"
+                >
+                  <Link2Off className="h-4 w-4" />
+                  {revokingLink ? "Revoking..." : "Revoke Bill Link"}
+                </Button>
+              )}
+
+            {!isDedicatedPrintPage && !isPublicView && (
               <Button
                 asChild
                 type="button"
@@ -661,6 +774,7 @@ export function InvoicePrintView({
             )}
 
             {!isDedicatedPrintPage &&
+              !isPublicView &&
               (onNewInvoice ? (
                 <Button
                   type="button"
@@ -688,6 +802,7 @@ export function InvoicePrintView({
               ))}
 
             {!isDedicatedPrintPage &&
+              !isPublicView &&
               canReturn &&
               invoice.status === "ISSUED" && (
                 <Button
@@ -703,6 +818,7 @@ export function InvoicePrintView({
               )}
 
             {!isDedicatedPrintPage &&
+              !isPublicView &&
               canRestore &&
               invoice.status === "ISSUED" && (
                 <Button
@@ -717,7 +833,7 @@ export function InvoicePrintView({
                 </Button>
               )}
 
-            {!isDedicatedPrintPage && (
+            {!isDedicatedPrintPage && !isPublicView && (
               <Button
                 asChild
                 type="button"
@@ -735,7 +851,7 @@ export function InvoicePrintView({
         </div>
       </div>
 
-      {canReturn && !isDedicatedPrintPage && (
+      {canReturn && !isDedicatedPrintPage && !isPublicView && (
         <ReturnProductDialog
           open={returnOpen}
           onOpenChange={setReturnOpen}
@@ -751,7 +867,7 @@ export function InvoicePrintView({
         />
       )}
 
-      {canRestore && !isDedicatedPrintPage && (
+      {canRestore && !isDedicatedPrintPage && !isPublicView && (
         <RestoreInvoiceDialog
           open={restoreOpen}
           onOpenChange={setRestoreOpen}
@@ -854,7 +970,7 @@ export function InvoicePrintView({
                       Mobile:
                     </span>
                     <span className="min-w-0 flex-1 border-b border-[#6B7280] pb-0.5 font-semibold tabular-nums text-[#111827]">
-                      {invoice.customerPhone || "\u00A0"}
+                      {!isPublicView && invoice.customerPhone ? invoice.customerPhone : "\u00A0"}
                     </span>
                   </div>
                 </div>
@@ -1216,7 +1332,9 @@ export function InvoicePrintView({
               {invoice.customerAddress && (
                 <p className="text-[#3B4D61]">{invoice.customerAddress}</p>
               )}
-              {invoice.customerPhone && <p>Mob: {invoice.customerPhone}</p>}
+              {!isPublicView && invoice.customerPhone && (
+                <p>Mob: {invoice.customerPhone}</p>
+              )}
               {invoice.customerGstin && (
                 <p className="font-mono">GSTIN: {invoice.customerGstin}</p>
               )}
@@ -1650,7 +1768,7 @@ export function InvoicePrintView({
                   </p>
                 )}
                 <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-[#142230]">
-                  {invoice.customerPhone && (
+                  {!isPublicView && invoice.customerPhone && (
                     <span>
                       Mobile: <strong>{invoice.customerPhone}</strong>
                     </span>

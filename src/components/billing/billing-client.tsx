@@ -37,6 +37,7 @@ import { CustomerFormDialog } from "@/components/customers/customer-form-dialog"
 import { InvoicePrintView } from "@/components/billing/invoice-print-view";
 import { ReturnProductDialog } from "@/components/billing/return-product-dialog";
 import { RestoreInvoiceDialog } from "@/components/billing/restore-invoice-dialog";
+import { SendWhatsAppButton } from "@/components/whatsapp/send-whatsapp-button";
 import {
   calculateWholesaleInvoicePaise,
   normalizePhoneForMatch,
@@ -3858,6 +3859,42 @@ export function BillingClient({
                           </div>
                         </div>
                         <div className="mt-2.5 grid grid-cols-2 gap-2">
+                          <div className="col-span-2">
+                            <SendWhatsAppButton
+                              mode="invoice"
+                              customerId={inv.customerId}
+                              customerName={inv.customerName}
+                              customerPhone={inv.customerPhone}
+                              shopSettings={bootstrap.shopSettings}
+                              source="INVOICE_HISTORY"
+                              invoice={{
+                                _id: inv._id,
+                                invoiceNumber: inv.invoiceNumber,
+                                invoiceDate: inv.invoiceDate,
+                                grandTotalPaise: inv.grandTotalPaise,
+                                balanceDuePaise: inv.balanceDuePaise,
+                                status: inv.status,
+                                publicToken: inv.publicToken,
+                                publicTokenExpiresAt: inv.publicTokenExpiresAt,
+                                publicTokenRevokedAt: inv.publicTokenRevokedAt,
+                              }}
+                              onLinkGenerated={(created) =>
+                                setInvoices((prev) =>
+                                  prev.map((row) =>
+                                    row._id === inv._id
+                                      ? {
+                                          ...row,
+                                          publicToken: created.publicToken,
+                                          publicTokenExpiresAt:
+                                            created.publicTokenExpiresAt,
+                                          publicTokenRevokedAt: null,
+                                        }
+                                      : row
+                                  )
+                                )
+                              }
+                            />
+                          </div>
                           <Button asChild size="sm" variant="outline">
                             <Link href={`/print/invoices/${inv._id}`}>
                               <Printer className="h-3.5 w-3.5" />
@@ -3997,7 +4034,45 @@ export function BillingClient({
                               />
                             </td>
                             <td className="whitespace-nowrap px-3 py-2.5 text-right">
-                              <div className="inline-flex items-center justify-end gap-1.5">
+                              <div className="inline-flex items-start justify-end gap-1.5">
+                                <SendWhatsAppButton
+                                  mode="invoice"
+                                  customerId={inv.customerId}
+                                  customerName={inv.customerName}
+                                  customerPhone={inv.customerPhone}
+                                  shopSettings={bootstrap.shopSettings}
+                                  source="INVOICE_HISTORY"
+                                  label="WhatsApp"
+                                  className="h-8 border-[#BFE6D6] bg-[#ECF8F3] px-2.5 text-xs text-[#166E4F] hover:bg-[#DCF2E9]"
+                                  invoice={{
+                                    _id: inv._id,
+                                    invoiceNumber: inv.invoiceNumber,
+                                    invoiceDate: inv.invoiceDate,
+                                    grandTotalPaise: inv.grandTotalPaise,
+                                    balanceDuePaise: inv.balanceDuePaise,
+                                    status: inv.status,
+                                    publicToken: inv.publicToken,
+                                    publicTokenExpiresAt:
+                                      inv.publicTokenExpiresAt,
+                                    publicTokenRevokedAt:
+                                      inv.publicTokenRevokedAt,
+                                  }}
+                                  onLinkGenerated={(created) =>
+                                    setInvoices((prev) =>
+                                      prev.map((row) =>
+                                        row._id === inv._id
+                                          ? {
+                                              ...row,
+                                              publicToken: created.publicToken,
+                                              publicTokenExpiresAt:
+                                                created.publicTokenExpiresAt,
+                                              publicTokenRevokedAt: null,
+                                            }
+                                          : row
+                                      )
+                                    )
+                                  }
+                                />
                                 {canCreateBill && inv.status === "ISSUED" && (
                                   <Button
                                     type="button"

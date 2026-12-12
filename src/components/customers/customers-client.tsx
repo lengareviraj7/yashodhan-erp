@@ -26,9 +26,12 @@ import { StatCard } from "@/components/shared/stat-card";
 import { EmptyState } from "@/components/shared/empty-state";
 import { StatusBadge } from "@/components/shared/status-badge";
 import { CustomerFormDialog } from "@/components/customers/customer-form-dialog";
+import { SendWhatsAppButton } from "@/components/whatsapp/send-whatsapp-button";
 import { formatDate, formatPaiseINR } from "@/lib/format";
 import { hasPermission } from "@/lib/auth/permissions";
 import type { UserRole } from "@/types/next-auth";
+import type { BillingShopHeaderDTO } from "@/services/billing.service";
+import type { ReminderInvoiceLine } from "@/lib/whatsapp/messages";
 import type {
   CustomerDTO,
   CustomerListItemDTO,
@@ -40,6 +43,17 @@ interface CustomersClientProps {
   initialCustomers: CustomerListItemDTO[];
   initialSummary: CustomerListSummaryDTO;
   initialVillages: string[];
+  shopSettings?: Pick<
+    BillingShopHeaderDTO,
+    | "companyName"
+    | "upiId"
+    | "upiName"
+    | "bankName"
+    | "bankAccountNo"
+    | "bankIfsc"
+    | "whatsappSettings"
+  >;
+  openInvoicesByCustomer?: Record<string, ReminderInvoiceLine[]>;
 }
 
 function balanceToneClass(paise: number) {
@@ -53,6 +67,15 @@ export function CustomersClient({
   initialCustomers,
   initialSummary,
   initialVillages,
+  shopSettings = {
+    companyName: "Yashodhan Garments",
+    upiId: "",
+    upiName: "",
+    bankName: "",
+    bankAccountNo: "",
+    bankIfsc: "",
+  },
+  openInvoicesByCustomer = {},
 }: CustomersClientProps) {
   const { toast } = useToast();
   const canManage = hasPermission(userRole, "customers:manage");
@@ -382,13 +405,24 @@ export function CustomersClient({
                     </div>
                   </div>
 
-                  <div className="mt-3 flex gap-2">
+                  <div className="mt-3 flex flex-wrap items-start gap-2">
                     <Button asChild size="sm" className="flex-1">
                       <Link href={`/customers/${c._id}`}>
                         <Eye className="h-3.5 w-3.5" />
                         Open Account
                       </Link>
                     </Button>
+                    <SendWhatsAppButton
+                      mode="reminder"
+                      customerId={c._id}
+                      customerName={c.shopName}
+                      customerPhone={c.phone}
+                      totalOutstandingPaise={c.outstandingBalancePaise}
+                      unpaidInvoices={openInvoicesByCustomer[c._id] ?? []}
+                      shopSettings={shopSettings}
+                      source="CUSTOMERS_LIST"
+                      label="WhatsApp"
+                    />
                     {canManage && (
                       <Button
                         type="button"
@@ -480,7 +514,19 @@ export function CustomersClient({
                       />
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <div className="inline-flex items-center gap-1.5">
+                      <div className="inline-flex items-start gap-1.5">
+                        <SendWhatsAppButton
+                          mode="reminder"
+                          customerId={c._id}
+                          customerName={c.shopName}
+                          customerPhone={c.phone}
+                          totalOutstandingPaise={c.outstandingBalancePaise}
+                          unpaidInvoices={openInvoicesByCustomer[c._id] ?? []}
+                          shopSettings={shopSettings}
+                          source="CUSTOMERS_LIST"
+                          label="WhatsApp"
+                          className="h-8 border-[#BFE6D6] bg-[#ECF8F3] px-2.5 text-xs text-[#166E4F] hover:bg-[#DCF2E9]"
+                        />
                         <Button asChild size="sm" variant="outline" className="h-8 px-2.5 text-xs">
                           <Link href={`/customers/${c._id}`}>
                             <Eye className="h-3.5 w-3.5" />

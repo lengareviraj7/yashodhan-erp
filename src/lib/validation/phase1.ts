@@ -159,4 +159,11 @@ export const companySettingsSchema = z.object({
     .default("CASH"),
   termsAndConditions: z.string().trim().max(1000).optional().default(""),
   returnPolicy: z.string().trim().max(1000).optional().default(""),
+  whatsappSettings: z
+    .object({
+      invoiceTemplate: z.string().trim().max(2000).optional(),
+      reminderTemplate: z.string().trim().max(2000).optional(),
+      publicLinkExpiryDays: z.number().int().min(1).max(365).optional(),
+    })
+    .optional(),
 });

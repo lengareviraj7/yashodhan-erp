@@ -16,8 +16,20 @@ import {
   type TaxCategoryConfig,
 } from "@/lib/domain/settings-defaults";
 
+import {
+  DEFAULT_WHATSAPP_INVOICE_TEMPLATE,
+  DEFAULT_WHATSAPP_REMINDER_TEMPLATE,
+} from "@/lib/whatsapp/messages";
+import { DEFAULT_PUBLIC_LINK_EXPIRY_DAYS } from "@/lib/whatsapp/tokens";
+
 export type ShopTaxMode = "EXCLUSIVE" | "INCLUSIVE";
 export type InvoicePrintFormat = "CLASSIC" | "A5" | "A4" | "THERMAL_80";
+
+export interface ShopWhatsAppSettings {
+  invoiceTemplate: string;
+  reminderTemplate: string;
+  publicLinkExpiryDays: number;
+}
 
 export interface IShopSettings {
   _id: Types.ObjectId;
@@ -73,6 +85,7 @@ export interface IShopSettings {
   defaultPaymentMethod: ShopDefaultPaymentMethod;
   termsAndConditions: string;
   returnPolicy: string;
+  whatsappSettings?: ShopWhatsAppSettings;
   onboardingCompleted: boolean;
   onboardingCompletedAt?: Date;
   onboardingCompletedBy?: Types.ObjectId;
@@ -109,6 +122,30 @@ const NamedCodeOptionSchema = new Schema<NamedCodeOption>(
   {
     code: { type: String, required: true, trim: true, maxlength: 40 },
     label: { type: String, required: true, trim: true, maxlength: 60 },
+  },
+  { _id: false }
+);
+
+const WhatsAppSettingsSchema = new Schema<ShopWhatsAppSettings>(
+  {
+    invoiceTemplate: {
+      type: String,
+      trim: true,
+      maxlength: 2000,
+      default: DEFAULT_WHATSAPP_INVOICE_TEMPLATE,
+    },
+    reminderTemplate: {
+      type: String,
+      trim: true,
+      maxlength: 2000,
+      default: DEFAULT_WHATSAPP_REMINDER_TEMPLATE,
+    },
+    publicLinkExpiryDays: {
+      type: Number,
+      default: DEFAULT_PUBLIC_LINK_EXPIRY_DAYS,
+      min: 1,
+      max: 365,
+    },
   },
   { _id: false }
 );
@@ -282,6 +319,14 @@ const ShopSettingsSchema = new Schema<IShopSettings>(
       default:
         "Manufacturing defect or size-mix discrepancy exchange within 7 days of delivery with original tags & intact packing. No cash refund after dispatch.",
     },
+    whatsappSettings: {
+      type: WhatsAppSettingsSchema,
+      default: () => ({
+        invoiceTemplate: DEFAULT_WHATSAPP_INVOICE_TEMPLATE,
+        reminderTemplate: DEFAULT_WHATSAPP_REMINDER_TEMPLATE,
+        publicLinkExpiryDays: DEFAULT_PUBLIC_LINK_EXPIRY_DAYS,
+      }),
+    },
     onboardingCompleted: { type: Boolean, required: true, default: false },
     onboardingCompletedAt: { type: Date },
     onboardingCompletedBy: { type: Schema.Types.ObjectId, ref: "User" },
@@ -340,6 +385,24 @@ function hydrateSettingsDefaults(doc: IShopSettings): IShopSettings {
     invoiceShowSizeBreakdown: doc.invoiceShowSizeBreakdown ?? true,
     invoiceShowBankDetails: doc.invoiceShowBankDetails ?? true,
     rawMaterialLowStockThreshold: doc.rawMaterialLowStockThreshold ?? 50,
+    whatsappSettings: {
+      invoiceTemplate:
+        doc.whatsappSettings?.invoiceTemplate?.trim() ||
+        DEFAULT_WHATSAPP_INVOICE_TEMPLATE,
+      reminderTemplate:
+        doc.whatsappSettings?.reminderTemplate?.trim() ||
+        DEFAULT_WHATSAPP_REMINDER_TEMPLATE,
+      publicLinkExpiryDays: Math.min(
+        365,
+        Math.max(
+          1,
+          Math.round(
+            doc.whatsappSettings?.publicLinkExpiryDays ??
+              DEFAULT_PUBLIC_LINK_EXPIRY_DAYS
+          )
+        )
+      ),
+    },
     onboardingCompleted: Boolean(doc.onboardingCompleted ?? false),
   };
 }

@@ -4,6 +4,8 @@ import { dbConnect } from "@/lib/db";
 import { ApiError } from "@/lib/errors";
 import { objectIdSchema } from "@/lib/validation/common";
 import { getCustomerProfile } from "@/services/customer.service";
+import { getShopSettings } from "@/models/ShopSettings";
+import { serializeBillingShopHeader } from "@/services/billing.service";
 import { CustomerDetailClient } from "@/components/customers/customer-detail-client";
 
 export const dynamic = "force-dynamic";
@@ -37,11 +39,14 @@ export default async function CustomerDetailPage({
     throw err;
   }
 
+  const settings = await getShopSettings();
+
   return (
     <CustomerDetailClient
       userRole={actor.role}
       initialProfile={profile}
       initialTab={sp.tab || "ledger"}
+      shopSettings={serializeBillingShopHeader(settings)}
     />
   );
 }

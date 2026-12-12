@@ -193,6 +193,16 @@ export default async function SettingsPage() {
         defaultPaymentMethod: settings.defaultPaymentMethod ?? "CASH",
         termsAndConditions: settings.termsAndConditions ?? "",
         returnPolicy: settings.returnPolicy ?? "",
+        ...(settings.whatsappSettings
+          ? {
+              whatsappSettings: {
+                invoiceTemplate: settings.whatsappSettings.invoiceTemplate,
+                reminderTemplate: settings.whatsappSettings.reminderTemplate,
+                publicLinkExpiryDays:
+                  settings.whatsappSettings.publicLinkExpiryDays,
+              },
+            }
+          : {}),
       }
     : null;
 

@@ -35,15 +35,27 @@ import { EmptyState } from "@/components/shared/empty-state";
 import { CustomerFormDialog } from "@/components/customers/customer-form-dialog";
 import { RecordCustomerPaymentDialog } from "@/components/customers/record-customer-payment-dialog";
 import { ReturnProductDialog } from "@/components/billing/return-product-dialog";
+import { SendWhatsAppButton } from "@/components/whatsapp/send-whatsapp-button";
 import { formatDate, formatPaiseINR } from "@/lib/format";
 import { hasPermission } from "@/lib/auth/permissions";
 import type { UserRole } from "@/types/next-auth";
+import type { BillingShopHeaderDTO } from "@/services/billing.service";
 import type { CustomerProfileDTO } from "@/services/customer.service";
 
 interface CustomerDetailClientProps {
   userRole: UserRole;
   initialProfile: CustomerProfileDTO;
   initialTab?: string;
+  shopSettings?: Pick<
+    BillingShopHeaderDTO,
+    | "companyName"
+    | "upiId"
+    | "upiName"
+    | "bankName"
+    | "bankAccountNo"
+    | "bankIfsc"
+    | "whatsappSettings"
+  >;
 }
 
 function entryTypeBadgeVariant(entryType: string) {
@@ -67,6 +79,14 @@ export function CustomerDetailClient({
   userRole,
   initialProfile,
   initialTab = "ledger",
+  shopSettings = {
+    companyName: "Yashodhan Garments",
+    upiId: "",
+    upiName: "",
+    bankName: "",
+    bankAccountNo: "",
+    bankIfsc: "",
+  },
 }: CustomerDetailClientProps) {
   const { toast } = useToast();
   const canManage = hasPermission(userRole, "customers:manage");
@@ -287,6 +307,24 @@ export function CustomerDetailClient({
                 Record Payment
               </Button>
             )}
+            <SendWhatsAppButton
+              mode="reminder"
+              customerId={customer._id}
+              customerName={customer.shopName}
+              customerPhone={customer.phone}
+              totalOutstandingPaise={summary.outstandingBalancePaise}
+              unpaidInvoices={invoices
+                .filter(
+                  (inv) => inv.status === "ISSUED" && inv.balanceDuePaise > 0
+                )
+                .map((inv) => ({
+                  invoiceNumber: inv.invoiceNumber,
+                  balanceDuePaise: inv.balanceDuePaise,
+                  dueDate: inv.dueDate,
+                }))}
+              shopSettings={shopSettings}
+              source="CUSTOMER_DETAIL"
+            />
             {canBill && (
               <Button
                 type="button"
@@ -841,6 +879,24 @@ export function CustomerDetailClient({
                                 Return Product
                               </Button>
                             )}
+                            <div className="col-span-2">
+                              <SendWhatsAppButton
+                                mode="invoice"
+                                customerId={customer._id}
+                                customerName={customer.shopName}
+                                customerPhone={customer.phone}
+                                shopSettings={shopSettings}
+                                source="CUSTOMER_PURCHASES"
+                                invoice={{
+                                  _id: inv._id,
+                                  invoiceNumber: inv.invoiceNumber,
+                                  invoiceDate: inv.invoiceDate,
+                                  grandTotalPaise: inv.grandTotalPaise,
+                                  balanceDuePaise: inv.balanceDuePaise,
+                                  status: inv.status,
+                                }}
+                              />
+                            </div>
                           </div>
                         )}
                       </div>
@@ -920,7 +976,28 @@ export function CustomerDetailClient({
                               </span>
                             </td>
                             <td className="whitespace-nowrap px-3 py-2.5 text-right">
-                              <div className="inline-flex items-center justify-end gap-1.5">
+                              <div className="inline-flex items-start justify-end gap-1.5">
+                                {inv.status === "ISSUED" && (
+                                  <SendWhatsAppButton
+                                    mode="invoice"
+                                    customerId={customer._id}
+                                    customerName={customer.shopName}
+                                    customerPhone={customer.phone}
+                                    shopSettings={shopSettings}
+                                    source="CUSTOMER_PURCHASES"
+                                    label="WhatsApp"
+                                    showDisabledReason={false}
+                                    className="h-7 border-[#BFE6D6] bg-[#ECF8F3] px-2 text-xs text-[#166E4F] hover:bg-[#DCF2E9]"
+                                    invoice={{
+                                      _id: inv._id,
+                                      invoiceNumber: inv.invoiceNumber,
+                                      invoiceDate: inv.invoiceDate,
+                                      grandTotalPaise: inv.grandTotalPaise,
+                                      balanceDuePaise: inv.balanceDuePaise,
+                                      status: inv.status,
+                                    }}
+                                  />
+                                )}
                                 {canCollect &&
                                   inv.status === "ISSUED" &&
                                   inv.balanceDuePaise > 0 && (

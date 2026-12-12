@@ -16,6 +16,11 @@ import {
 } from "@/lib/domain/settings-defaults";
 import { ShopSettings, getShopSettings } from "@/models/ShopSettings";
 import { recordAuditLog } from "@/models/AuditLog";
+import {
+  DEFAULT_WHATSAPP_INVOICE_TEMPLATE,
+  DEFAULT_WHATSAPP_REMINDER_TEMPLATE,
+} from "@/lib/whatsapp/messages";
+import { DEFAULT_PUBLIC_LINK_EXPIRY_DAYS } from "@/lib/whatsapp/tokens";
 
 export async function GET() {
   try {
@@ -76,6 +81,27 @@ export async function PUT(request: Request) {
         input.fitTypes ?? existing?.fitTypes,
         DEFAULT_FIT_TYPES
       );
+      const whatsappSettings = {
+        invoiceTemplate:
+          input.whatsappSettings?.invoiceTemplate?.trim() ||
+          existing?.whatsappSettings?.invoiceTemplate?.trim() ||
+          DEFAULT_WHATSAPP_INVOICE_TEMPLATE,
+        reminderTemplate:
+          input.whatsappSettings?.reminderTemplate?.trim() ||
+          existing?.whatsappSettings?.reminderTemplate?.trim() ||
+          DEFAULT_WHATSAPP_REMINDER_TEMPLATE,
+        publicLinkExpiryDays: Math.min(
+          365,
+          Math.max(
+            1,
+            Math.round(
+              input.whatsappSettings?.publicLinkExpiryDays ??
+                existing?.whatsappSettings?.publicLinkExpiryDays ??
+                DEFAULT_PUBLIC_LINK_EXPIRY_DAYS
+            )
+          )
+        ),
+      };
 
       const doc = await ShopSettings.findOneAndUpdate(
         { key: "DEFAULT" },
@@ -90,6 +116,7 @@ export async function PUT(request: Request) {
             colorCatalog,
             sleeveTypes,
             fitTypes,
+            whatsappSettings,
             key: "DEFAULT",
             updatedBy: actor.id,
           },
